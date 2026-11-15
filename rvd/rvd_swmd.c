@@ -39,7 +39,9 @@
 #define SWMD_CELLS (SWMD_GX * SWMD_GY)
 #define SWMD_STEP 4		   /* sample every 4th pixel, both ways */
 #define SWMD_HOLD_US 2000000	   /* motion stays on this long after a hit */
-#define SWMD_SETTLE_US 3000000	   /* rest after a whole-scene change */
+#define SWMD_SETTLE_US 3000000	   /* rest after a whole-scene change, at least */
+#define SWMD_SETTLE_MAX_US 20000000 /* ... and while it keeps changing, at most */
+#define SWMD_STILL_US 1500000	   /* the rest ends after this long without change */
 #define SWMD_GLOBAL_PCT 75	   /* more of the grid than this = scene change */
 #define SWMD_CONFIRM 2		   /* consecutive positive checks to report */
 
@@ -139,6 +141,15 @@ static int swmd_grab(rvd_state_t *st, int chn, int *cells)
 	return ret;
 }
 
+/* motion still on but nothing seen for the hold time: off */
+static void swmd_expire(rvd_state_t *st, int64_t now, int64_t last_hit)
+{
+	if (atomic_load(&st->ivs_motion) && now - last_hit > SWMD_HOLD_US) {
+		atomic_store(&st->ivs_motion, false);
+		RSS_DEBUG("motion: stopped");
+	}
+}
+
 void *rvd_swmd_thread(void *arg)
 {
 	rvd_state_t *st = arg;
@@ -146,7 +157,7 @@ void *rvd_swmd_thread(void *arg)
 	int cur[SWMD_CELLS], bg[SWMD_CELLS]; /* bg in 1/16 luma */
 	bool have_bg = false;
 	int hits = 0, fails = 0, checks = 0;
-	int64_t settle_until = 0, last_hit = 0;
+	int64_t settle_until = 0, settle_cap = 0, last_hit = 0;
 
 	RSS_INFO("motion: software detection thread started (fs %d)", chn);
 
@@ -206,13 +217,34 @@ void *rvd_swmd_thread(void *arg)
 			for (int i = 0; i < SWMD_CELLS; i++)
 				bg[i] = cur[i] << 4;
 			settle_until = now + SWMD_SETTLE_US;
+			settle_cap = now + SWMD_SETTLE_MAX_US;
 			hits = 0;
 			RSS_DEBUG("motion: scene change (%d/%d cells), resting", changed,
 				  SWMD_CELLS);
+			swmd_expire(st, now, last_hit);
 			continue;
 		}
-		if (now >= settle_until)
-			motion_now = changed >= swmd_min_cells[sens];
+		if (now < settle_until) {
+			/* After a lamp or IR-cut switch the exposure keeps moving
+			 * for many seconds, and not evenly (near walls, a glossy
+			 * car, chrome): rest until the picture has been still for
+			 * a moment, up to 20 s, re-baselining as it goes. A fixed
+			 * 3 s let a white light's own switch-off read as motion
+			 * and switch it back on (PB4, 2026-11-16). */
+			if (changed >= swmd_min_cells[sens]) {
+				int64_t until = now + SWMD_STILL_US;
+				if (until > settle_cap)
+					until = settle_cap;
+				if (until > settle_until)
+					settle_until = until;
+			}
+			for (int i = 0; i < SWMD_CELLS; i++)
+				bg[i] = cur[i] << 4;
+			hits = 0;
+			swmd_expire(st, now, last_hit);
+			continue;
+		}
+		motion_now = changed >= swmd_min_cells[sens];
 
 		/* background: quick where still, slow where something is, so
 		 * a parked car or a moved chair fades in over ~10 s. It tracks
