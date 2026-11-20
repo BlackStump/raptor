@@ -138,6 +138,9 @@ static const struct {
 	{"device", RCD_D_COUNT},
 	{"network", RCD_D_COUNT},
 	{"wifi", RCD_D_COUNT},
+	/* wlight (PB4/XM550 packages): a shell script, not a daemon. It
+	 * re-reads its section every few seconds, so a save is the apply. */
+	{"wlight", RCD_D_COUNT},
 	/* Every overlay element, whatever this camera called them; see
 	 * the [osd.*] keys below. */
 	{"osd.*", RCD_D_ROD},
@@ -625,6 +628,14 @@ static const rcd_key_t keys[] = {
 	 LIVE_SEL("set-threshold", "poll_interval_ms")},
 
 	/* -- Motion -- */
+	/* -- Motion white light (wlight) -- */
+	{"wlight", "enabled", V_BOOL, 0, 0, NULL, SAVED},
+	{"wlight", "level", V_INT, 1, 100, NULL, SAVED},
+	{"wlight", "hold", V_INT, 3, 600, NULL, SAVED},
+	{"wlight", "maxon", V_INT, 10, 3600, NULL, SAVED},
+	{"wlight", "trigger", V_INT, 1, 10, NULL, SAVED},
+	{"wlight", "thresh", V_INT, 3, 100, NULL, SAVED},
+
 	{"motion", "enabled", V_BOOL, 0, 0, NULL, SAVED},
 	{"motion", "algorithm", V_ENUM, 0, 0, choices_algorithm, SAVED},
 	{"motion", "sensitivity", V_INT, 0, 5, NULL, SAVED},
