@@ -24,6 +24,14 @@
  * taller than it is wide; persons are reported after two checks in a row
  * find them, and held for PERSON_HOLD_US after the last.
  *
+ * A NEW sighting must also move: between the two confirming checks the
+ * best box has to shift or change size (overlap below PERSON_STILL_IOU).
+ * Someone walking in does; a tinselled Christmas tree beside a shelf,
+ * which scored 30 in M5's settled night picture and over 50 in the
+ * frames while its lamps switched, does not (M5, 2026-11-22: white light
+ * on and off every 30 s in an empty garage). Once a person is counted,
+ * standing still keeps them counted.
+ *
  * COST
  *
  * One check takes about 0.07 s on the XM550 (NEON) and 0.5 s on the PB4
@@ -57,6 +65,7 @@
 #define PERSON_HOLD_US 3000000 /* persons stay reported this long after the last sighting */
 #define PERSON_CONFIRM 2       /* checks in a row that must find one */
 #define PERSON_MAX_BOXES 16
+#define PERSON_STILL_IOU 85 /* % overlap at which a new sighting counts as not moving */
 #define PERSON_DEFAULT_MODEL "/usr/share/raptor/person.qnet"
 
 static QNet *g_net;
@@ -168,8 +177,9 @@ static bool person_grab(rvd_state_t *st, int chn)
 	return ok;
 }
 
-/* People in g_in: boxes over the score, taller than wide */
-static int person_count(void)
+/* People in g_in: boxes over the score, taller than wide; *best gets the
+ * highest-scoring of them */
+static int person_count(QBox *best)
 {
 	QBox box[PERSON_MAX_BOXES];
 	int k = qnet_detect(g_net, g_in, g_mw, g_in + (size_t)g_mw * g_mh, g_mw, box,
@@ -177,8 +187,11 @@ static int person_count(void)
 	int n = 0;
 
 	for (int i = 0; i < k; i++) {
-		if (box[i].score >= g_score && box[i].h > box[i].w)
+		if (box[i].score >= g_score && box[i].h > box[i].w) {
+			if (!n || box[i].score > best->score)
+				*best = box[i];
 			n++;
+		}
 		RSS_DEBUG("person: box %d,%d %dx%d score %d%s", box[i].x, box[i].y, box[i].w,
 			  box[i].h, box[i].score,
 			  box[i].score >= g_score && box[i].h > box[i].w ? "" : " (not counted)");
@@ -186,11 +199,23 @@ static int person_count(void)
 	return k < 0 ? 0 : n;
 }
 
+/* overlap of two boxes, % of their union */
+static int iou_pct(const QBox *a, const QBox *b)
+{
+	int x0 = a->x > b->x ? a->x : b->x, y0 = a->y > b->y ? a->y : b->y;
+	int x1 = a->x + a->w < b->x + b->w ? a->x + a->w : b->x + b->w;
+	int y1 = a->y + a->h < b->y + b->h ? a->y + a->h : b->y + b->h;
+	long in = (x1 > x0 && y1 > y0) ? (long)(x1 - x0) * (y1 - y0) : 0;
+	long un = (long)a->w * a->h + (long)b->w * b->h - in;
+	return un > 0 ? (int)(in * 100 / un) : 0;
+}
+
 void *rvd_person_thread(void *arg)
 {
 	rvd_state_t *st = arg;
 	int chn = st->streams[1].fs_chn;
 	int hits = 0, last_n = 0, fails = 0;
+	QBox prev = {0};
 	int64_t last_seen = 0;
 
 	RSS_INFO("motion: person check thread started (fs %d)", chn);
@@ -212,9 +237,20 @@ void *rvd_person_thread(void *arg)
 			continue;
 		}
 		fails = 0;
-		int n = person_count();
+		QBox best = {0};
+		int n = person_count(&best);
 		if (n > 0) {
-			hits++;
+			/* a new sighting has to move between its checks; someone
+			 * already counted may stand still */
+			if (hits > 0 && !atomic_load(&st->ivs_person_count) &&
+			    iou_pct(&best, &prev) >= PERSON_STILL_IOU) {
+				RSS_DEBUG("person: box at %d,%d %dx%d did not move; not counted", best.x,
+					  best.y, best.w, best.h);
+				hits = 1; /* keep it as the first sighting */
+			} else {
+				hits++;
+			}
+			prev = best;
 			last_n = n;
 		} else {
 			hits = 0;
