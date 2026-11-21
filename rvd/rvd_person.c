@@ -30,6 +30,11 @@
  * (ARMv6, no NEON); it runs only while motion is on, at most every
  * [motion] person_interval_ms (default 500).
  *
+ * It checks while motion is on, and also while someone was seen in the
+ * last PERSON_HOLD_US: a lamp that a person switched on changes the whole
+ * picture, software motion rests until it settles, and without this the
+ * person would drop out of view (and the lamp go off) while still there.
+ *
  * [motion] person = true turns it on (it needs the software motion path);
  * person_model names the model file.
  */
@@ -193,7 +198,7 @@ void *rvd_person_thread(void *arg)
 		usleep((useconds_t)g_interval_ms * 1000);
 		int64_t now = rss_timestamp_us();
 
-		if (!atomic_load(&st->ivs_motion)) {
+		if (!atomic_load(&st->ivs_motion) && !atomic_load(&st->ivs_person_count)) {
 			hits = 0;
 			if (atomic_load(&st->ivs_person_count) && now - last_seen > PERSON_HOLD_US) {
 				atomic_store(&st->ivs_person_count, 0);
