@@ -1603,6 +1603,8 @@ int rvd_pipeline_init(rvd_state_t *st)
 		st->ivs_enabled = false;
 		if (rvd_swmd_init(st) != RSS_OK)
 			RSS_WARN("motion detection disabled");
+		else
+			st->person = rvd_person_init(st) == RSS_OK;
 	}
 	if (st->ivs_enabled) {
 		int ivs_ret = rvd_ivs_init(st);

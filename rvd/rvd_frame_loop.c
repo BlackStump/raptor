@@ -503,6 +503,18 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 			atomic_store(&st->swmd_active, false);
 		}
 		pthread_attr_destroy(&sw_attr);
+
+		/* person check: qnet needs room for its im2col rows */
+		if (st->person && st->swmd_tid) {
+			pthread_attr_t pa;
+			pthread_attr_init(&pa);
+			pthread_attr_setstacksize(&pa, 256 * 1024);
+			if (pthread_create(&st->person_tid, &pa, rvd_person_thread, st) != 0) {
+				RSS_ERROR("person check thread create failed");
+				st->person_tid = 0;
+			}
+			pthread_attr_destroy(&pa);
+		}
 	}
 
 	/* Main thread: handle control socket */
@@ -592,6 +604,10 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 		atomic_store(&st->swmd_active, false);
 		pthread_join(st->swmd_tid, NULL);
 		st->swmd_tid = 0;
+		if (st->person_tid) {
+			pthread_join(st->person_tid, NULL);
+			st->person_tid = 0;
+		}
 	}
 
 	/* Stop all encoder threads + disable FS + stop enc */

@@ -1,0 +1,229 @@
+/*
+ * rvd_person.c -- is the motion a person? (software, for HALs with no IVS)
+ *
+ * Software motion (rvd_swmd.c) says something moved; on a garage camera
+ * that is as often a car's reflection, a neighbour's lamp or a shadow as a
+ * person. While motion is on, this thread runs OpenIPC's CPU person
+ * detector (cpu-models' qnet engine, qnet.c, and its person model) on the
+ * sub-stream a few times a second and keeps ivs_person_count: the number
+ * of people it is sure of, 0 when none. `ivs-status` reports it as
+ * "persons", which wlight (person = true) and anything else can use.
+ *
+ * THE INPUT
+ *
+ * The model takes one NV21 picture of exactly qnet_width() x qnet_height()
+ * (320x192). The whole sub-stream frame is scaled into it, aspect kept,
+ * the rest left mid-grey: a person anywhere in the view is seen, at the
+ * cost of resolution (a 640x360 frame becomes 320x180).
+ *
+ * WHAT COUNTS AS A PERSON
+ *
+ * Bench frames (PB4 and XM550, 2026-11-16): a person scored 55-75, an
+ * empty garage up to 44 -- the car's rear, as wide boxes. So a box counts
+ * when it scores at least [motion] person_score (default 50) and is
+ * taller than it is wide; persons are reported after two checks in a row
+ * find them, and held for PERSON_HOLD_US after the last.
+ *
+ * COST
+ *
+ * One check takes about 0.07 s on the XM550 (NEON) and 0.5 s on the PB4
+ * (ARMv6, no NEON); it runs only while motion is on, at most every
+ * [motion] person_interval_ms (default 500).
+ *
+ * [motion] person = true turns it on (it needs the software motion path);
+ * person_model names the model file.
+ */
+
+#include <errno.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <sys/auxv.h>
+#ifndef HWCAP_NEON
+#define HWCAP_NEON (1 << 12)
+#endif
+#endif
+
+#include "qnet.h"
+#include "rvd.h"
+
+#define PERSON_HOLD_US 3000000 /* persons stay reported this long after the last sighting */
+#define PERSON_CONFIRM 2       /* checks in a row that must find one */
+#define PERSON_MAX_BOXES 16
+#define PERSON_DEFAULT_MODEL "/usr/share/raptor/person.qnet"
+
+static QNet *g_net;
+static int g_score = 50;
+static int g_interval_ms = 500;
+static uint8_t *g_in; /* model input, NV21 */
+static int g_mw, g_mh;
+
+int rvd_person_init(rvd_state_t *st)
+{
+	if (!rss_config_get_bool(st->cfg, "motion", "person", false))
+		return RSS_ERR;
+	if (!st->swmd) {
+		RSS_WARN("motion: person check needs the software motion path ([motion] "
+			 "algorithm = soft); off");
+		return RSS_ERR;
+	}
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+	if (!(getauxval(AT_HWCAP) & HWCAP_NEON)) {
+		RSS_WARN("motion: person check built for NEON, and this CPU has none; off");
+		return RSS_ERR;
+	}
+#endif
+	const char *path =
+		rss_config_get_str(st->cfg, "motion", "person_model", PERSON_DEFAULT_MODEL);
+	g_net = qnet_open(path);
+	if (!g_net) {
+		RSS_WARN("motion: cannot load the person model %s; person check off", path);
+		return RSS_ERR;
+	}
+	g_mw = qnet_width(g_net);
+	g_mh = qnet_height(g_net);
+	g_in = malloc((size_t)g_mw * g_mh * 3 / 2);
+	if (!g_in) {
+		qnet_close(g_net);
+		g_net = NULL;
+		return RSS_ERR;
+	}
+	g_score = rss_config_get_int(st->cfg, "motion", "person_score", 50);
+	if (g_score < 1)
+		g_score = 1;
+	if (g_score > 100)
+		g_score = 100;
+	g_interval_ms = rss_config_get_int(st->cfg, "motion", "person_interval_ms", 500);
+	if (g_interval_ms < 100)
+		g_interval_ms = 100;
+	st->ivs_persondet = true; /* ivs-status reports "persons" from here on */
+	atomic_store(&st->ivs_person_count, 0);
+	RSS_INFO("motion: person check on (%s, %dx%d input, score >= %d, every %d ms while "
+		 "motion)",
+		 path, g_mw, g_mh, g_score, g_interval_ms);
+	return RSS_OK;
+}
+
+/* The whole frame, scaled into the model's input with its aspect kept,
+ * nearest pixel; the border mid-grey. NV12 sources get U and V swapped. */
+static void person_scale(const uint8_t *src, int w, int h, bool nv12)
+{
+	/* scale (x1024) that fits w x h into g_mw x g_mh */
+	int sx = g_mw * 1024 / w, sy = g_mh * 1024 / h;
+	int s = sx < sy ? sx : sy;
+	int dw = w * s / 1024, dh = h * s / 1024;
+	int ox = (g_mw - dw) / 2 & ~1, oy = (g_mh - dh) / 2 & ~1;
+	uint8_t *y = g_in, *vu = g_in + (size_t)g_mw * g_mh;
+	const uint8_t *suv = src + (size_t)w * h;
+
+	memset(y, 128, (size_t)g_mw * g_mh);
+	memset(vu, 128, (size_t)g_mw * g_mh / 2);
+	for (int dy = 0; dy < dh; dy++) {
+		const uint8_t *row = src + (size_t)(dy * 1024 / s) * w;
+		uint8_t *d = y + (size_t)(oy + dy) * g_mw + ox;
+		for (int dx = 0; dx < dw; dx++)
+			d[dx] = row[dx * 1024 / s];
+	}
+	for (int dy = 0; dy < dh / 2; dy++) {
+		int syc = (dy * 2 * 1024 / s) / 2;
+		const uint8_t *row = suv + (size_t)syc * w;
+		uint8_t *d = vu + (size_t)(oy / 2 + dy) * g_mw + ox;
+		for (int dx = 0; dx < dw / 2; dx++) {
+			int sxc = (dx * 2 * 1024 / s) / 2;
+			uint8_t a = row[sxc * 2], b = row[sxc * 2 + 1];
+			d[dx * 2] = nv12 ? b : a; /* V */
+			d[dx * 2 + 1] = nv12 ? a : b; /* U */
+		}
+	}
+}
+
+/* One sub-stream frame into g_in; false when none came */
+static bool person_grab(rvd_state_t *st, int chn)
+{
+	rss_frame_info_t info = {0};
+	void *frame = NULL;
+	bool ok = false;
+
+	pthread_mutex_lock(&rvd_raw_lock);
+	RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, chn, 1);
+	int ret = RSS_HAL_CALL(st->ops, fs_get_frame, st->hal_ctx, chn, &frame, &info);
+	if (ret == 0 && frame && info.virt_addr && info.width >= 64 && info.height >= 64 &&
+	    (info.pixfmt == RSS_PIXFMT_NV12 || info.pixfmt == RSS_PIXFMT_NV21) &&
+	    info.size >= (uint32_t)info.width * info.height * 3 / 2) {
+		person_scale(info.virt_addr, info.width, info.height,
+			     info.pixfmt == RSS_PIXFMT_NV12);
+		ok = true;
+	}
+	if (frame)
+		RSS_HAL_CALL(st->ops, fs_release_frame, st->hal_ctx, chn, frame);
+	RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, chn, 0);
+	pthread_mutex_unlock(&rvd_raw_lock);
+	return ok;
+}
+
+/* People in g_in: boxes over the score, taller than wide */
+static int person_count(void)
+{
+	QBox box[PERSON_MAX_BOXES];
+	int k = qnet_detect(g_net, g_in, g_mw, g_in + (size_t)g_mw * g_mh, g_mw, box,
+			    PERSON_MAX_BOXES, g_score);
+	int n = 0;
+
+	for (int i = 0; i < k; i++) {
+		if (box[i].score >= g_score && box[i].h > box[i].w)
+			n++;
+		RSS_DEBUG("person: box %d,%d %dx%d score %d%s", box[i].x, box[i].y, box[i].w,
+			  box[i].h, box[i].score,
+			  box[i].score >= g_score && box[i].h > box[i].w ? "" : " (not counted)");
+	}
+	return k < 0 ? 0 : n;
+}
+
+void *rvd_person_thread(void *arg)
+{
+	rvd_state_t *st = arg;
+	int chn = st->streams[1].fs_chn;
+	int hits = 0, last_n = 0, fails = 0;
+	int64_t last_seen = 0;
+
+	RSS_INFO("motion: person check thread started (fs %d)", chn);
+	while (rss_running(st->running) && atomic_load(&st->swmd_active)) {
+		usleep((useconds_t)g_interval_ms * 1000);
+		int64_t now = rss_timestamp_us();
+
+		if (!atomic_load(&st->ivs_motion)) {
+			hits = 0;
+			if (atomic_load(&st->ivs_person_count) && now - last_seen > PERSON_HOLD_US) {
+				atomic_store(&st->ivs_person_count, 0);
+				RSS_DEBUG("person: gone");
+			}
+			continue;
+		}
+		if (!person_grab(st, chn)) {
+			if (fails++ % 40 == 0)
+				RSS_DEBUG("person: no frame from fs %d", chn);
+			continue;
+		}
+		fails = 0;
+		int n = person_count();
+		if (n > 0) {
+			hits++;
+			last_n = n;
+		} else {
+			hits = 0;
+		}
+		if (hits >= PERSON_CONFIRM) {
+			last_seen = now;
+			if (atomic_exchange(&st->ivs_person_count, last_n) == 0)
+				RSS_INFO("person: %d in view", last_n);
+		} else if (atomic_load(&st->ivs_person_count) && now - last_seen > PERSON_HOLD_US) {
+			atomic_store(&st->ivs_person_count, 0);
+			RSS_DEBUG("person: gone");
+		}
+	}
+	atomic_store(&st->ivs_person_count, 0);
+	RSS_INFO("motion: person check thread exiting");
+	return NULL;
+}

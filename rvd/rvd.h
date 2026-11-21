@@ -194,6 +194,11 @@ struct rvd_state {
 	_Atomic bool swmd_active;
 	_Atomic int swmd_sens;	      /* 0-4, IVS's scale */
 	_Atomic int swmd_interval_ms; /* between checks */
+
+	/* Person check on software motion (rvd_person.c): fills
+	 * ivs_person_count and sets ivs_persondet. */
+	bool person;
+	pthread_t person_tid;
 };
 
 /* rvd_pipeline.c */
@@ -240,5 +245,9 @@ void *rvd_ivs_thread(void *arg);
 extern pthread_mutex_t rvd_raw_lock; /* serialises raw fs_get_frame users */
 int rvd_swmd_init(rvd_state_t *st);
 void *rvd_swmd_thread(void *arg);
+
+/* rvd_person.c */
+int rvd_person_init(rvd_state_t *st);
+void *rvd_person_thread(void *arg);
 
 #endif /* RVD_H */

@@ -1,4 +1,5 @@
-SRCS := rvd_main.c rvd_pipeline.c rvd_frame_loop.c rvd_ctrl.c rvd_osd.c rvd_ivs.c rvd_swmd.c rvd_ring_size.c
+SRCS := rvd_main.c rvd_pipeline.c rvd_frame_loop.c rvd_ctrl.c rvd_osd.c rvd_ivs.c rvd_swmd.c rvd_ring_size.c \
+        rvd_person.c qnet.c
 OBJS := $(SRCS:.c=.o)
 BIN  := rvd
 
@@ -24,6 +25,14 @@ $(OBJS): $(CONFIG_STAMP)
 $(BIN): $(OBJS) $(LIB_DEPS)
 	@echo "  LD      $@"
 	$(Q)$(CC) -o $@ $(OBJS) $(LIBS) $(LDFLAGS)
+
+# The person detector's engine (OpenIPC cpu-models) has NEON kernels: the
+# XM530/550 has NEON beside its soft-float ABI, so build those in there;
+# rvd_person.c checks the CPU for it at start. Elsewhere the plain C path.
+ifneq ($(filter -DPLATFORM_XM530,$(CFLAGS)),)
+qnet.o rvd_person.o: CFLAGS += -mfpu=neon -mfloat-abi=softfp
+endif
+qnet.o: CFLAGS += -O3 -Wno-unused-function
 
 %.o: %.c
 	@echo "  CC      $<"
