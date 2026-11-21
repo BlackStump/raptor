@@ -635,6 +635,7 @@ static const rcd_key_t keys[] = {
 	{"wlight", "maxon", V_INT, 10, 3600, NULL, SAVED},
 	{"wlight", "trigger", V_INT, 1, 10, NULL, SAVED},
 	{"wlight", "thresh", V_INT, 3, 100, NULL, SAVED},
+	{"wlight", "person", V_BOOL, 0, 0, NULL, SAVED},
 
 	{"motion", "enabled", V_BOOL, 0, 0, NULL, SAVED},
 	{"motion", "algorithm", V_ENUM, 0, 0, choices_algorithm, SAVED},
