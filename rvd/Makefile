@@ -27,9 +27,10 @@ $(BIN): $(OBJS) $(LIB_DEPS)
 	$(Q)$(CC) -o $@ $(OBJS) $(LIBS) $(LDFLAGS)
 
 # The person detector's engine (OpenIPC cpu-models) has NEON kernels: the
-# XM530/550 has NEON beside its soft-float ABI, so build those in there;
-# rvd_person.c checks the CPU for it at start. Elsewhere the plain C path.
-ifneq ($(filter -DPLATFORM_XM530,$(CFLAGS)),)
+# XM530/550 and the Hi3516CV610 (Cortex-A7) have NEON beside their
+# soft-float ABI, so build those in there; rvd_person.c checks the CPU for
+# it at start. Elsewhere the plain C path.
+ifneq ($(filter -DPLATFORM_XM530 -DPLATFORM_HI3516CV610,$(CFLAGS)),)
 qnet.o rvd_person.o: CFLAGS += -mfpu=neon -mfloat-abi=softfp
 endif
 qnet.o: CFLAGS += -O3 -Wno-unused-function
