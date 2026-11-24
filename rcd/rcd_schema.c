@@ -564,6 +564,12 @@ static const rcd_key_t keys[] = {
 	 LIVE_SEL("set-threshold", "night_threshold")},
 	{"ircut", "day_threshold", V_INT, 0, 1000000, NULL,
 	 LIVE_SEL("set-threshold", "day_threshold")},
+	/* gain trigger: night -> day by colour too (R/G, B/G x256 outside
+	 * the IR-only window); 0 = that bound unset */
+	{"ircut", "ir_rg_min", V_INT, 0, 4095, NULL, LIVE_SEL("set-threshold", "ir_rg_min")},
+	{"ircut", "ir_rg_max", V_INT, 0, 4095, NULL, LIVE_SEL("set-threshold", "ir_rg_max")},
+	{"ircut", "ir_bg_min", V_INT, 0, 4095, NULL, LIVE_SEL("set-threshold", "ir_bg_min")},
+	{"ircut", "ir_bg_max", V_INT, 0, 4095, NULL, LIVE_SEL("set-threshold", "ir_bg_max")},
 	/*
 	 * GPIO pin assignments. These describe the board rather than any
 	 * behaviour, and are normally read from /etc/thingino.json -- but that

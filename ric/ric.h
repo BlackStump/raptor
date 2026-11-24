@@ -166,6 +166,16 @@ typedef struct {
 	/* Gain trigger thresholds (legacy, trigger=gain only) */
 	int night_threshold; /* gain above this → night */
 	int day_threshold;   /* gain below this → day */
+	/*
+	 * Gain trigger, night -> day by colour as well (HiSilicon's IR-auto
+	 * way, ss_mpi_isp_ir_auto): at night the white balance is held at
+	 * unity, so R/G and B/G (wb_rgain/wb_bgain, 256 = 1.0) are the light's
+	 * own colour. IR alone sits inside this window; a lamp or daylight
+	 * moves it out, which the gain cannot show while the IR swamps the
+	 * exposure. Outside the window (for hysteresis_sec) -> day. 0 = that
+	 * bound unset; all four 0 = off.
+	 */
+	int ir_rg_min, ir_rg_max, ir_bg_min, ir_bg_max;
 
 	/* ADC trigger (trigger=adc only) */
 	int adc_channel; /* SU_ADC channel number (default 0) */

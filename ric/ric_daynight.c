@@ -1024,6 +1024,23 @@ void ric_poll_exposure(ric_state_t *st)
 		want_day = have_gain && total_gain < (uint32_t)st->settings.day_threshold;
 		snprintf(why, sizeof(why), "gain=%u, night>%d day<%d", total_gain,
 			 st->settings.night_threshold, st->settings.day_threshold);
+		/* night -> day by colour: R/G or B/G out of the IR-only window
+		 * (only meaningful in night, where the white balance is unity) */
+		const ric_config_t *k = &st->settings;
+		if (st->current_mode == RIC_MODE_NIGHT && wb_rgain && wb_bgain &&
+		    (k->ir_rg_min || k->ir_rg_max || k->ir_bg_min || k->ir_bg_max)) {
+			bool out = (k->ir_rg_min && wb_rgain < k->ir_rg_min) ||
+				   (k->ir_rg_max && wb_rgain > k->ir_rg_max) ||
+				   (k->ir_bg_min && wb_bgain < k->ir_bg_min) ||
+				   (k->ir_bg_max && wb_bgain > k->ir_bg_max);
+			if (out) {
+				want_day = true;
+				want_night = false;
+			}
+			size_t n = strlen(why);
+			snprintf(why + n, sizeof(why) - n, "; r/g %u b/g %u%s", wb_rgain, wb_bgain,
+				 out ? " (not IR alone)" : "");
+		}
 	}
 
 	ric_debounce(st, want_night, want_day, total_gain, why);

@@ -127,6 +127,10 @@ static void load_config(ric_state_t *st)
 	c->day_threshold =
 		cfg_clamp("day_threshold", rss_config_get_int(cfg, "ircut", "day_threshold", 25000),
 			  0, INT_MAX);
+	c->ir_rg_min = cfg_clamp("ir_rg_min", rss_config_get_int(cfg, "ircut", "ir_rg_min", 0), 0, 4095);
+	c->ir_rg_max = cfg_clamp("ir_rg_max", rss_config_get_int(cfg, "ircut", "ir_rg_max", 0), 0, 4095);
+	c->ir_bg_min = cfg_clamp("ir_bg_min", rss_config_get_int(cfg, "ircut", "ir_bg_min", 0), 0, 4095);
+	c->ir_bg_max = cfg_clamp("ir_bg_max", rss_config_get_int(cfg, "ircut", "ir_bg_max", 0), 0, 4095);
 
 	c->hysteresis_sec = cfg_clamp(
 		"hysteresis_sec", rss_config_get_int(cfg, "ircut", "hysteresis_sec", 5), 1, 300);
@@ -326,6 +330,15 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "must be >= 0");
 			c->day_threshold = val;
 			cfg_key = "day_threshold";
+		} else if (strcmp(key, "ir_rg_min") == 0 || strcmp(key, "ir_rg_max") == 0 ||
+			   strcmp(key, "ir_bg_min") == 0 || strcmp(key, "ir_bg_max") == 0) {
+			if (val < 0 || val > 4095)
+				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "range 0-4095");
+			if (key[3] == 'r')
+				*(key[7] == 'i' ? &c->ir_rg_min : &c->ir_rg_max) = val;
+			else
+				*(key[7] == 'i' ? &c->ir_bg_min : &c->ir_bg_max) = val;
+			cfg_key = key;
 		} else if (strcmp(key, "hysteresis_sec") == 0) {
 			if (val < 1 || val > 300)
 				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "range 1-300");
@@ -528,6 +541,10 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		cJSON_AddNumberToObject(r, "day_gain_pct", c->day_gain_pct);
 		cJSON_AddNumberToObject(r, "night_threshold", c->night_threshold);
 		cJSON_AddNumberToObject(r, "day_threshold", c->day_threshold);
+		cJSON_AddNumberToObject(r, "ir_rg_min", c->ir_rg_min);
+		cJSON_AddNumberToObject(r, "ir_rg_max", c->ir_rg_max);
+		cJSON_AddNumberToObject(r, "ir_bg_min", c->ir_bg_min);
+		cJSON_AddNumberToObject(r, "ir_bg_max", c->ir_bg_max);
 		cJSON_AddNumberToObject(r, "hysteresis_sec", c->hysteresis_sec);
 		cJSON_AddNumberToObject(r, "poll_interval_ms", c->poll_interval_ms);
 		cJSON_AddNumberToObject(r, "night_fps", c->night_fps);
