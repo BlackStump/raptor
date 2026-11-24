@@ -30,7 +30,12 @@
  * which scored 30 in M5's settled night picture and over 50 in the
  * frames while its lamps switched, does not (M5, 2026-11-22: white light
  * on and off every 30 s in an empty garage). Once a person is counted,
- * standing still keeps them counted.
+ * standing still keeps them counted -- for PERSON_STILL_MAX_US. A count
+ * whose box has not moved for that long is dropped, and has to move again
+ * to come back: a parked car scored as a person once and then stayed
+ * counted with nobody there (h82raptor1, 2026-11-24, persons 1 for good).
+ * A real person standing still loses the light after that and gets it
+ * back on the next movement.
  *
  * COST
  *
@@ -66,6 +71,7 @@
 #define PERSON_CONFIRM 2       /* checks in a row that must find one */
 #define PERSON_MAX_BOXES 16
 #define PERSON_STILL_IOU 85 /* % overlap at which a new sighting counts as not moving */
+#define PERSON_STILL_MAX_US 30000000 /* a counted person who has not moved for this long is dropped */
 #define PERSON_DEFAULT_MODEL "/usr/share/raptor/person.qnet"
 
 static QNet *g_net;
@@ -216,7 +222,7 @@ void *rvd_person_thread(void *arg)
 	int chn = st->streams[1].fs_chn;
 	int hits = 0, last_n = 0, fails = 0;
 	QBox prev = {0};
-	int64_t last_seen = 0;
+	int64_t last_seen = 0, moved_at = 0;
 
 	RSS_INFO("motion: person check thread started (fs %d)", chn);
 	while (rss_running(st->running) && atomic_load(&st->swmd_active)) {
@@ -242,11 +248,23 @@ void *rvd_person_thread(void *arg)
 		if (n > 0) {
 			/* a new sighting has to move between its checks; someone
 			 * already counted may stand still */
-			if (hits > 0 && !atomic_load(&st->ivs_person_count) &&
-			    iou_pct(&best, &prev) >= PERSON_STILL_IOU) {
+			/* against the last box seen, also across checks that saw
+			 * nothing: a false box that comes and goes in one place
+			 * must not count as moving each time it comes back */
+			bool moved = prev.w == 0 || iou_pct(&best, &prev) < PERSON_STILL_IOU;
+			if (moved)
+				moved_at = now;
+			if (hits > 0 && !atomic_load(&st->ivs_person_count) && !moved) {
 				RSS_DEBUG("person: box at %d,%d %dx%d did not move; not counted", best.x,
 					  best.y, best.w, best.h);
 				hits = 1; /* keep it as the first sighting */
+			} else if (atomic_load(&st->ivs_person_count) &&
+				   now - moved_at > PERSON_STILL_MAX_US) {
+				RSS_INFO("person: box at %d,%d %dx%d has not moved for %d s; dropped",
+					 best.x, best.y, best.w, best.h, PERSON_STILL_MAX_US / 1000000);
+				atomic_store(&st->ivs_person_count, 0);
+				hits = 1; /* as a new sighting: it must move to count again */
+				last_n = 0;
 			} else {
 				hits++;
 			}
