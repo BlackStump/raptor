@@ -41,6 +41,14 @@ typedef enum {
  * near either edge clicks the filter back and forth.
  */
 #define RIC_LIGHT_GAP 3
+/* The filter offset, open over closed: ~3 measured (XM550 2x); a reading
+ * past this is an AE still moving, not a filter. */
+#define RIC_LIGHT_OFFSET_MAX 6
+/* A reading counts once the gain holds within this for 3 polls in a row:
+ * HiSilicon's AE walks for many seconds after the IR goes off (an H82 read
+ * 39, 42, 43, 47 in four checks under one lamp at a fixed 4-poll wait). */
+#define RIC_LIGHT_SETTLE_PCT 3
+#define RIC_LIGHT_WAIT_MAX   20
 
 /* Photo mode detection phases */
 typedef enum {
@@ -290,6 +298,12 @@ typedef struct {
 	int light_fail_holdoff;	  /* next holdoff after a dark check, polls (doubles) */
 	int light_calib_polls;	  /* night entry: IR held off this many polls to learn the offset */
 	int light_day_last;	  /* the last day reading, for that */
+	uint32_t light_prev_gain; /* settle test: the previous poll's gain */
+	int light_agree;	  /* consecutive polls within RIC_LIGHT_SETTLE_PCT */
+	int light_wait_left;	  /* polls a reading may still wait for the AE */
+	int light_holdoff_total;  /* the back-off probe_holdoff_polls started at */
+	uint32_t light_check_gain; /* the IR-lit gain just before the last check */
+	bool light_day_settled;	   /* the last day reading had settled */
 
 	/* Photo mode state */
 	ric_photo_state_t photo;

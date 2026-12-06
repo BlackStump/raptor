@@ -386,6 +386,24 @@ static int log2_q8(uint32_t x)
 	return n * 256 + (int)(f + corr);
 }
 
+/* One poll of the settle test; true once the gain has held within
+ * RIC_LIGHT_SETTLE_PCT for three polls in a row. */
+static bool light_settled(ric_state_t *st, uint32_t g)
+{
+	uint32_t p = st->light_prev_gain;
+	uint32_t d = p > g ? p - g : g - p;
+	st->light_agree = (p && d * 100 <= p * RIC_LIGHT_SETTLE_PCT) ? st->light_agree + 1 : 0;
+	st->light_prev_gain = g;
+	return st->light_agree >= 2;
+}
+
+static void light_settle_begin(ric_state_t *st)
+{
+	st->light_prev_gain = 0;
+	st->light_agree = 0;
+	st->light_wait_left = RIC_LIGHT_WAIT_MAX;
+}
+
 int ric_light_level(uint32_t total_gain)
 {
 	if (total_gain == 0)
@@ -1060,15 +1078,23 @@ void ric_poll_exposure(ric_state_t *st)
 		 * changed since the last day poll, so the difference is the
 		 * filter's alone -- learned here at every dusk, then the IR
 		 * comes on and the IR-lit baseline settles as usual. */
-		if (--st->light_calib_polls == 0) {
-			if (have_gain && st->light_day_last >= 0) {
-				int off = ric_light_level(total_gain) - st->light_day_last;
-				off = off < 0 ? 0 : off > 15 ? 15 : off;
+		bool settled = have_gain && light_settled(st, total_gain);
+		if (st->light_calib_polls > 1)
+			st->light_calib_polls--;
+		else if (!settled && --st->light_wait_left > 0)
+			; /* past the minimum: wait for the AE, up to the cap */
+		else if (--st->light_calib_polls == 0) {
+			if (settled && st->light_day_last >= 0) {
+				int raw = ric_light_level(total_gain);
+				int off = raw - st->light_day_last;
+				off = off < 0 ? 0 : off > RIC_LIGHT_OFFSET_MAX ? RIC_LIGHT_OFFSET_MAX : off;
 				if (off != st->light_offset)
 					RSS_INFO("light: filter out reads %d over day's %d: offset %d -> %d",
-						 off + st->light_day_last, st->light_day_last,
-						 st->light_offset, off);
+						 raw, st->light_day_last, st->light_offset, off);
 				st->light_offset = off;
+			} else {
+				RSS_INFO("light: the AE did not settle at night entry; offset stays %d",
+					 st->light_offset);
 			}
 			if (st->settings.ir850_enabled)
 				ric_irled_drive(st, false, true);
@@ -1106,7 +1132,7 @@ void ric_poll_exposure(ric_state_t *st)
 			st->probe_active = false;
 			if (st->light_learn_wait > 0 && --st->light_learn_wait == 0) {
 				int off = st->light_probe_level - level;
-				off = off < 0 ? 0 : off > 15 ? 15 : off;
+				off = off < 0 ? 0 : off > RIC_LIGHT_OFFSET_MAX ? RIC_LIGHT_OFFSET_MAX : off;
 				if (off != st->light_offset)
 					RSS_INFO("light: the IR-off check read %d, day reads %d: "
 						 "filter offset %d -> %d",
@@ -1117,6 +1143,7 @@ void ric_poll_exposure(ric_state_t *st)
 						 "over-read; back to night, corrected for next time",
 						 level, k->night_light);
 			}
+			st->light_day_settled = light_settled(st, total_gain);
 			want_night = level < k->night_light;
 			snprintf(why, sizeof(why), "light %d, night below %d", level, k->night_light);
 		} else if (!ir_banks) {
@@ -1128,23 +1155,38 @@ void ric_poll_exposure(ric_state_t *st)
 				 st->light_offset, seen, k->day_light);
 		} else if (!st->probe_active) {
 			bool colour = false;
-			if (wb_rgain && wb_bgain &&
+			if (st->light_agree >= 2 && wb_rgain && wb_bgain &&
 			    (k->ir_rg_min || k->ir_rg_max || k->ir_bg_min || k->ir_bg_max))
 				colour = (k->ir_rg_min && wb_rgain < k->ir_rg_min) ||
 					 (k->ir_rg_max && wb_rgain > k->ir_rg_max) ||
 					 (k->ir_bg_min && wb_bgain < k->ir_bg_min) ||
 					 (k->ir_bg_max && wb_bgain > k->ir_bg_max);
-			bool dip = false;
-			if (st->night_gain_baseline > 0) {
+			/* Only a settled gain counts, either way: the AE walks for
+			 * many polls after the IR comes back from a check, and a
+			 * reading mid-walk would raise the reference or call the
+			 * rest of the walk a dip. A lamp is seen once the AE has
+			 * settled on it, a few seconds later. */
+			bool steady = light_settled(st, total_gain);
+			bool dip = false, strong = false;
+			if (st->night_gain_baseline > 0 && steady) {
 				if (total_gain > st->night_gain_baseline)
 					st->night_gain_baseline = total_gain; /* the darker it got */
 				dip = k->probe_gain_pct > 0 &&
 				      total_gain < st->night_gain_baseline *
 							   (uint32_t)k->probe_gain_pct / 100;
+				/* Half the reference or less is new light, not drift: a
+				 * failed check keeps the reference it found, so this does
+				 * not repeat for a lamp between the knobs -- it may cut a
+				 * long back-off short, after 30 s at least. */
+				strong = total_gain < st->night_gain_baseline / 2;
 			}
+			int min_gap = st->light_fail_holdoff > 0 ? 30 * 1000 / poll_ms : 0;
 			bool recheck = false;
 			if (k->probe_recheck_sec > 0 && st->probe_recheck_polls > 0)
 				recheck = --st->probe_recheck_polls == 0;
+			if (strong && st->probe_holdoff_polls > 0 &&
+			    st->light_holdoff_total - st->probe_holdoff_polls >= min_gap)
+				st->probe_holdoff_polls = 0;
 			if (st->probe_holdoff_polls > 0 && !recheck) {
 				st->probe_holdoff_polls--;
 				st->probe_dip_run = 0;
@@ -1156,6 +1198,8 @@ void ric_poll_exposure(ric_state_t *st)
 					ric_irled_drive(st, true, false);
 				st->probe_active = true;
 				st->probe_polls_left = RIC_PROBE_SETTLE_POLLS + hyst_polls + 3;
+				st->light_check_gain = total_gain;
+				light_settle_begin(st);
 				RSS_INFO("light: IR off to read the scene (%s)",
 					 recheck  ? "interval check"
 					 : colour ? "colour left the IR-only window"
@@ -1167,9 +1211,15 @@ void ric_poll_exposure(ric_state_t *st)
 				 dip ? ", gain dipped" : "", colour ? ", colour not IR" : "");
 		} else {
 			int seen = level - st->light_offset;
+			bool settled = light_settled(st, total_gain);
 			st->probe_polls_left--;
 			if (st->probe_polls_left > hyst_polls + 2) {
 				/* AE still settling without the IR */
+			} else if (!settled && st->light_wait_left > 0) {
+				/* still walking: hold the window open, up to the cap */
+				st->light_wait_left--;
+				st->probe_polls_left++;
+				st->day_count = 0;
 			} else {
 				want_day = seen >= k->day_light;
 				if (want_day)
@@ -1185,11 +1235,14 @@ void ric_poll_exposure(ric_state_t *st)
 										   : first;
 					int cap = 900 * 1000 / poll_ms;
 					st->probe_holdoff_polls = hold;
+					st->light_holdoff_total = hold;
 					st->light_fail_holdoff = hold * 2 > cap ? cap : hold * 2;
-					/* resample the IR-lit baseline: the next dip is
-					 * measured from now */
-					st->cooldown_remaining = 3;
-					ric_baseline_settle_begin(st);
+					/* The next dip is measured from the IR-lit gain just
+					 * before this check: settled, and with whatever light
+					 * the check found in it. Re-sampling after the IR
+					 * comes back would catch the AE mid-walk and call the
+					 * rest of the walk a dip. */
+					st->night_gain_baseline = st->light_check_gain;
 					RSS_INFO("light: IR-off check read %d, %d less the filter, under "
 						 "day %d; IR back on, next check in %ds",
 						 level, seen, k->day_light, hold * poll_ms / 1000);
@@ -1248,9 +1301,11 @@ void ric_poll_exposure(ric_state_t *st)
 	if (st->settings.trigger == RIC_TRIGGER_LIGHT && before != st->current_mode) {
 		const ric_config_t *k = &st->settings;
 		st->light_fail_holdoff = 0;
-		if (st->current_mode == RIC_MODE_NIGHT &&
+		if (st->current_mode == RIC_MODE_NIGHT && st->light_day_settled &&
 		    (((k->gpio_irled >= 0 || k->pwm_irled >= 0 || k->irled_cmd[0]) && k->ir850_enabled) ||
 		     (k->gpio_irled2 >= 0 && k->ir940_enabled))) {
+			/* (a sudden dark -- a light switched off -- leaves day
+			 * unsettled; the offset then waits for a slow dusk) */
 			/* ric_set_mode lit the IR with the filter; hold it off for
 			 * the filter-offset reading first (branch above) */
 			if (k->ir850_enabled)
@@ -1259,6 +1314,7 @@ void ric_poll_exposure(ric_state_t *st)
 				ric_irled_drive(st, true, false);
 			st->light_day_last = day_last;
 			st->light_calib_polls = RIC_PROBE_SETTLE_POLLS + 1;
+			light_settle_begin(st);
 			st->cooldown_remaining = 0;
 		}
 		/* A day the IR-off check found is compared with day's own
