@@ -321,6 +321,12 @@ static void collect_ric(cJSON *state)
 		cJSON_AddNumberToObject(o, "exposure_us", json_int(exp, "exposure_us", 0));
 		cJSON_AddNumberToObject(o, "ae_luma", json_int(exp, "ae_luma", 0));
 	}
+	const cJSON *light = cJSON_GetObjectItemCaseSensitive(resp, "light");
+	if (cJSON_IsNumber(light))
+		cJSON_AddNumberToObject(o, "light", light->valuedouble);
+	const cJSON *probing = cJSON_GetObjectItemCaseSensitive(resp, "probing");
+	if (cJSON_IsBool(probing))
+		cJSON_AddBoolToObject(o, "probing", cJSON_IsTrue(probing));
 
 	cJSON_Delete(resp);
 
@@ -335,6 +341,9 @@ static void collect_ric(cJSON *state)
 		"day_gain_pct",
 		"night_threshold",
 		"day_threshold",
+		"night_light",
+		"day_light",
+		"light_offset",
 		"hysteresis_sec",
 		"poll_interval_ms",
 		"photo_ev_night",

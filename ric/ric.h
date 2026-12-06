@@ -31,7 +31,16 @@ typedef enum {
 	RIC_TRIGGER_GAIN = 1,  /* total_gain fixed thresholds (sensor-dependent, legacy) */
 	RIC_TRIGGER_ADC = 2,   /* SU_ADC photoresistor (hardware LDR, most reliable) */
 	RIC_TRIGGER_PHOTO = 3, /* EV + AWB multi-stage with anti-interference */
+	RIC_TRIGGER_LIGHT = 4, /* one light level, two thresholds, IR-off check at night */
 } ric_trigger_t;
+
+/*
+ * Light level for trigger = light: 10*log10(1e9 / total_gain), so bigger is
+ * brighter and +3 is twice the light where gain carries the exposure. The
+ * two thresholds must stay this far apart -- a factor of two -- or a light
+ * near either edge clicks the filter back and forth.
+ */
+#define RIC_LIGHT_GAP 3
 
 /* Photo mode detection phases */
 typedef enum {
@@ -137,6 +146,14 @@ typedef struct {
 	int pwm_irled_period; /* period, ns */
 	char pwm_irled_path[64];
 	/*
+	 * ir850 bank switched by a command instead (the H8x lamps: PWM with
+	 * pad setup, done by the board's `lamp` script). "%d" in it becomes
+	 * irled_level when on and 0 when off. Used only when neither
+	 * gpio_irled nor pwm_irled is set.
+	 */
+	char irled_cmd[96];
+	int irled_level; /* 1-100 */
+	/*
 	 * Inverted drive, single-pin forms only: a dual-pin ircut
 	 * expresses polarity by pin order (first = day, second = night)
 	 * and never needs these. Inversion happens here in userspace;
@@ -176,6 +193,16 @@ typedef struct {
 	 * bound unset; all four 0 = off.
 	 */
 	int ir_rg_min, ir_rg_max, ir_bg_min, ir_bg_max;
+
+	/*
+	 * Light trigger (trigger=light): night below night_light, day at or
+	 * above day_light, both on the light level above; day_light is held
+	 * at least RIC_LIGHT_GAP over night_light. In night the IR swamps the
+	 * reading, so the day test is an IR-off check (the probe settings
+	 * above say when), read less the learned filter offset.
+	 */
+	int night_light;
+	int day_light;
 
 	/* ADC trigger (trigger=adc only) */
 	int adc_channel; /* SU_ADC channel number (default 0) */
@@ -250,6 +277,20 @@ typedef struct {
 	int settle_agree_run;
 	int settle_extend_left;
 
+	/*
+	 * Light trigger. The IR-off check at night reads with the filter
+	 * out, which lets in more light than day's filter does, so it reads
+	 * brighter: light_offset is that difference, learned at every switch
+	 * the check makes (its reading less the first settled day reading).
+	 */
+	int light_now;		  /* last light level, -1 before the first reading */
+	int light_offset;	  /* filter-out over filter-in, light units */
+	int light_probe_level;	  /* raw reading that made the last check switch to day */
+	int light_learn_wait;	  /* day polls until it is compared with day, 0 = none */
+	int light_fail_holdoff;	  /* next holdoff after a dark check, polls (doubles) */
+	int light_calib_polls;	  /* night entry: IR held off this many polls to learn the offset */
+	int light_day_last;	  /* the last day reading, for that */
+
 	/* Photo mode state */
 	ric_photo_state_t photo;
 
@@ -289,6 +330,7 @@ void ric_set_isp_mode(ric_mode_t mode);
 void ric_apply_night_fps(ric_state_t *st, ric_mode_t mode);
 int ric_ircut_drive(ric_state_t *st, ric_mode_t pos);
 int ric_irled_drive(ric_state_t *st, bool bank940, bool on);
+int ric_light_level(uint32_t total_gain);
 void ric_poll_exposure(ric_state_t *st);
 bool ric_adc_start(ric_state_t *st);
 void ric_adc_cleanup(ric_state_t *st);

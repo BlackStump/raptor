@@ -352,6 +352,49 @@ static int pwm_irled_set(ric_config_t *c, bool on)
 	return 0;
 }
 
+/*
+ * The ir850 bank through a command (irled_cmd): its "%d" becomes the level,
+ * 0 for off. Spliced rather than passed to printf, since the text comes
+ * from the config file.
+ */
+static int irled_cmd_set(ric_config_t *c, bool on)
+{
+	char cmd[160];
+	const char *at = strstr(c->irled_cmd, "%d");
+	if (at)
+		snprintf(cmd, sizeof(cmd), "%.*s%d%s", (int)(at - c->irled_cmd), c->irled_cmd,
+			 on ? c->irled_level : 0, at + 2);
+	else
+		snprintf(cmd, sizeof(cmd), "%s %d", c->irled_cmd, on ? c->irled_level : 0);
+	int rc = system(cmd);
+	if (rc != 0)
+		RSS_WARN("irled_cmd '%s' exited %d", cmd, rc);
+	return rc == 0 ? 0 : -1;
+}
+
+/*
+ * Light level from total gain: 10*log10(1e9 / gain), whole units. In fixed
+ * point, log2 to 1/256 with a quadratic mantissa (error under 0.01), so ric
+ * needs no libm.
+ */
+static int log2_q8(uint32_t x)
+{
+	int n = 31 - __builtin_clz(x);
+	uint32_t f = n >= 8 ? (x >> (n - 8)) & 0xff : (x << (8 - n)) & 0xff; /* mantissa, q8 */
+	/* log2(1+f) ~ f + 0.3466 f (1 - f) */
+	uint32_t corr = f * (256 - f) * 89 / 65536;
+	return n * 256 + (int)(f + corr);
+}
+
+int ric_light_level(uint32_t total_gain)
+{
+	if (total_gain == 0)
+		return 99;
+	int q8 = log2_q8(1000000000u) - log2_q8(total_gain); /* log2(1e9/gain), q8 */
+	int level = (q8 * 30103 / 10000 + 128) >> 8;	      /* 10*log10 = 3.0103*log2 */
+	return level < 0 ? 0 : level > 99 ? 99 : level;
+}
+
 void ric_gpio_init(ric_state_t *st)
 {
 	gpio_export(st->settings.gpio_ircut);
@@ -370,6 +413,8 @@ void ric_gpio_init(ric_state_t *st)
 	}
 	if (st->settings.gpio_irled < 0 && st->settings.pwm_irled >= 0)
 		pwm_irled_set(&st->settings, false);
+	else if (st->settings.gpio_irled < 0 && st->settings.irled_cmd[0])
+		irled_cmd_set(&st->settings, false);
 }
 
 /*
@@ -452,6 +497,11 @@ int ric_irled_drive(ric_state_t *st, bool bank940, bool on)
 		pwm_irled_set(c, on);
 		RSS_INFO("ir850: pwm %d duty %d/%d ns (%s)", c->pwm_irled, on ? c->pwm_irled_duty : 0,
 			 c->pwm_irled_period, on ? "on" : "off");
+		return 0;
+	}
+	if (!bank940 && pin < 0 && c->irled_cmd[0]) {
+		irled_cmd_set(c, on);
+		RSS_INFO("ir850: %s (%s)", c->irled_cmd, on ? "on" : "off");
 		return 0;
 	}
 	if (pin < 0)
@@ -582,6 +632,9 @@ void ric_trigger_rearm(ric_state_t *st)
 	st->probe_holdoff_polls = 0;
 	st->probe_dip_run = 0;
 	st->probe_recheck_polls = 0;
+	st->light_learn_wait = 0;
+	st->light_fail_holdoff = 0;
+	st->light_calib_polls = 0;
 	ric_photo_reset(&st->photo, PHOTO_PHASE_NIGHT_DETECT);
 
 	if (st->current_mode == RIC_MODE_NIGHT) {
@@ -861,7 +914,8 @@ void ric_poll_exposure(ric_state_t *st)
 		 * lifts luma over the threshold, day mode cuts the LEDs,
 		 * the scene goes dark again, and the filter clicks all
 		 * night. */
-		bool ir_banks = ((st->settings.gpio_irled >= 0 || st->settings.pwm_irled >= 0) &&
+		bool ir_banks = ((st->settings.gpio_irled >= 0 || st->settings.pwm_irled >= 0 ||
+				  st->settings.irled_cmd[0]) &&
 				 st->settings.ir850_enabled) ||
 				(st->settings.gpio_irled2 >= 0 && st->settings.ir940_enabled);
 		bool ir_lit = ir_banks && st->current_mode == RIC_MODE_NIGHT && !st->probe_active;
@@ -1001,6 +1055,150 @@ void ric_poll_exposure(ric_state_t *st)
 			 ae_luma, st->settings.night_luma, total_gain, st->settings.night_gain,
 			 st->night_gain_baseline, st->settings.day_gain_pct,
 			 st->probe_active ? " (probing)" : "");
+	} else if (st->settings.trigger == RIC_TRIGGER_LIGHT && st->light_calib_polls > 0) {
+		/* Night entry: filter out, IR held off. The scene has not
+		 * changed since the last day poll, so the difference is the
+		 * filter's alone -- learned here at every dusk, then the IR
+		 * comes on and the IR-lit baseline settles as usual. */
+		if (--st->light_calib_polls == 0) {
+			if (have_gain && st->light_day_last >= 0) {
+				int off = ric_light_level(total_gain) - st->light_day_last;
+				off = off < 0 ? 0 : off > 15 ? 15 : off;
+				if (off != st->light_offset)
+					RSS_INFO("light: filter out reads %d over day's %d: offset %d -> %d",
+						 off + st->light_day_last, st->light_day_last,
+						 st->light_offset, off);
+				st->light_offset = off;
+			}
+			if (st->settings.ir850_enabled)
+				ric_irled_drive(st, false, true);
+			if (st->settings.ir940_enabled)
+				ric_irled_drive(st, true, true);
+			st->cooldown_remaining = 3;
+			ric_baseline_settle_begin(st);
+		}
+		snprintf(why, sizeof(why), "night entry, IR held off to learn the filter offset");
+	} else if (st->settings.trigger == RIC_TRIGGER_LIGHT) {
+		/*
+		 * One light level, two thresholds. Day reads it straight: no
+		 * IR, filter in. Night cannot, because the IR LEDs light the
+		 * scene themselves, so night turns them off for a few polls
+		 * and reads the scene's own light -- less light_offset, since
+		 * the filter is out and lets in more. The check runs when the
+		 * gain dips under the IR-lit baseline (a lamp, dawn), when the
+		 * colour leaves the IR-only window where one is set, and every
+		 * probe_recheck_sec; a check that finds the dark backs off,
+		 * doubling up to 15 minutes. Every rule is the same rule, so a
+		 * light that means day means day however it arrives.
+		 */
+		const ric_config_t *k = &st->settings;
+		bool ir_banks = ((k->gpio_irled >= 0 || k->pwm_irled >= 0 || k->irled_cmd[0]) &&
+				 k->ir850_enabled) ||
+				(k->gpio_irled2 >= 0 && k->ir940_enabled);
+		int hyst_polls = k->hysteresis_sec;
+		int poll_ms = k->poll_interval_ms > 0 ? k->poll_interval_ms : 1000;
+		int level = have_gain ? ric_light_level(total_gain) : -1;
+		st->light_now = level;
+
+		if (level < 0) {
+			snprintf(why, sizeof(why), "no gain reading");
+		} else if (st->current_mode == RIC_MODE_DAY) {
+			st->probe_active = false;
+			if (st->light_learn_wait > 0 && --st->light_learn_wait == 0) {
+				int off = st->light_probe_level - level;
+				off = off < 0 ? 0 : off > 15 ? 15 : off;
+				if (off != st->light_offset)
+					RSS_INFO("light: the IR-off check read %d, day reads %d: "
+						 "filter offset %d -> %d",
+						 st->light_probe_level, level, st->light_offset, off);
+				st->light_offset = off;
+				if (level < k->night_light)
+					RSS_WARN("light: day reads %d, under night %d -- the check "
+						 "over-read; back to night, corrected for next time",
+						 level, k->night_light);
+			}
+			want_night = level < k->night_light;
+			snprintf(why, sizeof(why), "light %d, night below %d", level, k->night_light);
+		} else if (!ir_banks) {
+			/* No IR this ric can switch: the night reading is the
+			 * scene's own, through the open filter. */
+			int seen = level - st->light_offset;
+			want_day = seen >= k->day_light;
+			snprintf(why, sizeof(why), "light %d less filter %d = %d, day at %d", level,
+				 st->light_offset, seen, k->day_light);
+		} else if (!st->probe_active) {
+			bool colour = false;
+			if (wb_rgain && wb_bgain &&
+			    (k->ir_rg_min || k->ir_rg_max || k->ir_bg_min || k->ir_bg_max))
+				colour = (k->ir_rg_min && wb_rgain < k->ir_rg_min) ||
+					 (k->ir_rg_max && wb_rgain > k->ir_rg_max) ||
+					 (k->ir_bg_min && wb_bgain < k->ir_bg_min) ||
+					 (k->ir_bg_max && wb_bgain > k->ir_bg_max);
+			bool dip = false;
+			if (st->night_gain_baseline > 0) {
+				if (total_gain > st->night_gain_baseline)
+					st->night_gain_baseline = total_gain; /* the darker it got */
+				dip = k->probe_gain_pct > 0 &&
+				      total_gain < st->night_gain_baseline *
+							   (uint32_t)k->probe_gain_pct / 100;
+			}
+			bool recheck = false;
+			if (k->probe_recheck_sec > 0 && st->probe_recheck_polls > 0)
+				recheck = --st->probe_recheck_polls == 0;
+			if (st->probe_holdoff_polls > 0 && !recheck) {
+				st->probe_holdoff_polls--;
+				st->probe_dip_run = 0;
+			} else if (recheck || ((dip || colour) && ++st->probe_dip_run >= 3)) {
+				st->probe_dip_run = 0;
+				if (k->ir850_enabled)
+					ric_irled_drive(st, false, false);
+				if (k->ir940_enabled)
+					ric_irled_drive(st, true, false);
+				st->probe_active = true;
+				st->probe_polls_left = RIC_PROBE_SETTLE_POLLS + hyst_polls + 3;
+				RSS_INFO("light: IR off to read the scene (%s)",
+					 recheck  ? "interval check"
+					 : colour ? "colour left the IR-only window"
+						  : "gain dipped under the IR-lit baseline");
+			} else if (!dip && !colour) {
+				st->probe_dip_run = 0;
+			}
+			snprintf(why, sizeof(why), "light %d with IR on%s%s", level,
+				 dip ? ", gain dipped" : "", colour ? ", colour not IR" : "");
+		} else {
+			int seen = level - st->light_offset;
+			st->probe_polls_left--;
+			if (st->probe_polls_left > hyst_polls + 2) {
+				/* AE still settling without the IR */
+			} else {
+				want_day = seen >= k->day_light;
+				if (want_day)
+					st->light_probe_level = level;
+				if (st->probe_polls_left <= 0) {
+					if (k->ir850_enabled)
+						ric_irled_drive(st, false, true);
+					if (k->ir940_enabled)
+						ric_irled_drive(st, true, true);
+					st->probe_active = false;
+					int first = k->probe_holdoff_sec * 1000 / poll_ms;
+					int hold = st->light_fail_holdoff > first ? st->light_fail_holdoff
+										   : first;
+					int cap = 900 * 1000 / poll_ms;
+					st->probe_holdoff_polls = hold;
+					st->light_fail_holdoff = hold * 2 > cap ? cap : hold * 2;
+					/* resample the IR-lit baseline: the next dip is
+					 * measured from now */
+					st->cooldown_remaining = 3;
+					ric_baseline_settle_begin(st);
+					RSS_INFO("light: IR-off check read %d, %d less the filter, under "
+						 "day %d; IR back on, next check in %ds",
+						 level, seen, k->day_light, hold * poll_ms / 1000);
+					want_day = false;
+				}
+			}
+			snprintf(why, sizeof(why), "IR-off check: light %d less filter %d = %d, day at %d",
+				 level, st->light_offset, seen, k->day_light);
+		}
 	} else if (st->settings.trigger == RIC_TRIGGER_ADC) {
 		/*
 		 * ADC mode: read photoresistor via SU_ADC.
@@ -1043,5 +1241,33 @@ void ric_poll_exposure(ric_state_t *st)
 		}
 	}
 
+	ric_mode_t before = st->current_mode;
+	bool checked = st->probe_active;
+	int day_last = st->light_now;
 	ric_debounce(st, want_night, want_day, total_gain, why);
+	if (st->settings.trigger == RIC_TRIGGER_LIGHT && before != st->current_mode) {
+		const ric_config_t *k = &st->settings;
+		st->light_fail_holdoff = 0;
+		if (st->current_mode == RIC_MODE_NIGHT &&
+		    (((k->gpio_irled >= 0 || k->pwm_irled >= 0 || k->irled_cmd[0]) && k->ir850_enabled) ||
+		     (k->gpio_irled2 >= 0 && k->ir940_enabled))) {
+			/* ric_set_mode lit the IR with the filter; hold it off for
+			 * the filter-offset reading first (branch above) */
+			if (k->ir850_enabled)
+				ric_irled_drive(st, false, false);
+			if (k->ir940_enabled)
+				ric_irled_drive(st, true, false);
+			st->light_day_last = day_last;
+			st->light_calib_polls = RIC_PROBE_SETTLE_POLLS + 1;
+			st->cooldown_remaining = 0;
+		}
+		/* A day the IR-off check found is compared with day's own
+		 * reading once the AE has settled behind the filter. */
+		if (st->current_mode == RIC_MODE_DAY) {
+			if (!checked && st->light_now >= 0)
+				st->light_probe_level = st->light_now; /* no IR to switch */
+			st->light_learn_wait = 3;
+			st->probe_active = false;
+		}
+	}
 }

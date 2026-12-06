@@ -64,6 +64,11 @@ static void load_config(ric_state_t *st)
 	c->pwm_irled_period = rss_config_get_int(cfg, "ircut", "pwm_irled_period", 10000);
 	snprintf(c->pwm_irled_path, sizeof(c->pwm_irled_path), "%s",
 		 rss_config_get_str(cfg, "ircut", "pwm_irled_path", "/proc/driver/pwm"));
+	snprintf(c->irled_cmd, sizeof(c->irled_cmd), "%s",
+		 rss_config_get_str(cfg, "ircut", "irled_cmd", ""));
+	c->irled_level = rss_config_get_int(cfg, "ircut", "irled_level", 50);
+	if (c->irled_level < 1 || c->irled_level > 100)
+		c->irled_level = 50;
 	if (c->pwm_irled_period < 1)
 		c->pwm_irled_period = 10000;
 	if (c->pwm_irled_duty < 0 || c->pwm_irled_duty > c->pwm_irled_period)
@@ -89,6 +94,8 @@ static void load_config(ric_state_t *st)
 		c->trigger = RIC_TRIGGER_ADC;
 	else if (strcmp(trigger, "photo") == 0)
 		c->trigger = RIC_TRIGGER_PHOTO;
+	else if (strcmp(trigger, "light") == 0)
+		c->trigger = RIC_TRIGGER_LIGHT;
 	else
 		c->trigger = RIC_TRIGGER_LUMA;
 
@@ -131,6 +138,18 @@ static void load_config(ric_state_t *st)
 	c->ir_rg_max = cfg_clamp("ir_rg_max", rss_config_get_int(cfg, "ircut", "ir_rg_max", 0), 0, 4095);
 	c->ir_bg_min = cfg_clamp("ir_bg_min", rss_config_get_int(cfg, "ircut", "ir_bg_min", 0), 0, 4095);
 	c->ir_bg_max = cfg_clamp("ir_bg_max", rss_config_get_int(cfg, "ircut", "ir_bg_max", 0), 0, 4095);
+
+	/* Light thresholds (trigger=light): defaults from an H82 in a garage,
+	 * dark 35, a single lamp 44 */
+	c->night_light =
+		cfg_clamp("night_light", rss_config_get_int(cfg, "ircut", "night_light", 40), 0, 99);
+	c->day_light =
+		cfg_clamp("day_light", rss_config_get_int(cfg, "ircut", "day_light", 43), 0, 99);
+	if (c->day_light < c->night_light + RIC_LIGHT_GAP) {
+		RSS_WARN("day_light %d is closer than %d to night_light %d; using %d", c->day_light,
+			 RIC_LIGHT_GAP, c->night_light, c->night_light + RIC_LIGHT_GAP);
+		c->day_light = c->night_light + RIC_LIGHT_GAP;
+	}
 
 	c->hysteresis_sec = cfg_clamp(
 		"hysteresis_sec", rss_config_get_int(cfg, "ircut", "hysteresis_sec", 5), 1, 300);
@@ -330,6 +349,19 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "must be >= 0");
 			c->day_threshold = val;
 			cfg_key = "day_threshold";
+		} else if (strcmp(key, "night_light") == 0 || strcmp(key, "day_light") == 0) {
+			bool is_night = key[0] == 'n';
+			if (val < 0 || val > 99)
+				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "range 0-99");
+			int night = is_night ? val : c->night_light;
+			int day = is_night ? c->day_light : val;
+			if (day < night + RIC_LIGHT_GAP)
+				return rss_ctrl_resp_error(
+					resp_buf, resp_buf_size,
+					is_night ? "keep it at least 3 under Go to day above"
+						 : "keep it at least 3 over Go to night below");
+			*(is_night ? &c->night_light : &c->day_light) = val;
+			cfg_key = key;
 		} else if (strcmp(key, "ir_rg_min") == 0 || strcmp(key, "ir_rg_max") == 0 ||
 			   strcmp(key, "ir_bg_min") == 0 || strcmp(key, "ir_bg_max") == 0) {
 			if (val < 0 || val > 4095)
@@ -482,7 +514,7 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		char tbuf[16] = "";
 		if (rss_json_get_str(cmd_json, "value", tbuf, sizeof(tbuf)) != 0)
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size,
-						   "need value (luma, gain, adc, photo)");
+						   "need value (luma, gain, adc, photo, light)");
 		ric_config_t *c = &st->settings;
 		ric_trigger_t t;
 		if (strcmp(tbuf, "luma") == 0)
@@ -493,9 +525,11 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 			t = RIC_TRIGGER_ADC;
 		else if (strcmp(tbuf, "photo") == 0)
 			t = RIC_TRIGGER_PHOTO;
+		else if (strcmp(tbuf, "light") == 0)
+			t = RIC_TRIGGER_LIGHT;
 		else
 			return rss_ctrl_resp_error(resp_buf, resp_buf_size,
-						   "unknown trigger (luma, gain, adc, photo)");
+						   "unknown trigger (luma, gain, adc, photo, light)");
 		if (t == c->trigger)
 			return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
 
@@ -535,7 +569,11 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 					c->trigger == RIC_TRIGGER_LUMA	 ? "luma"
 					: c->trigger == RIC_TRIGGER_GAIN ? "gain"
 					: c->trigger == RIC_TRIGGER_ADC	 ? "adc"
+					: c->trigger == RIC_TRIGGER_LIGHT ? "light"
 									 : "photo");
+		cJSON_AddNumberToObject(r, "night_light", c->night_light);
+		cJSON_AddNumberToObject(r, "day_light", c->day_light);
+		cJSON_AddNumberToObject(r, "light_offset", st->light_offset);
 		cJSON_AddNumberToObject(r, "night_luma", c->night_luma);
 		cJSON_AddNumberToObject(r, "night_gain", c->night_gain);
 		cJSON_AddNumberToObject(r, "day_gain_pct", c->day_gain_pct);
@@ -604,8 +642,20 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 		cJSON_AddStringToObject(r, "state",
 					st->current_mode == RIC_MODE_DAY ? "day" : "night");
 		cJSON *sub = exp_resp[0] ? cJSON_Parse(exp_resp) : NULL;
-		if (sub)
+		if (sub) {
+			/* The light level beside the readings it comes from, on
+			 * every trigger: it is the number the light trigger's
+			 * two thresholds are set by. */
+			const cJSON *g = cJSON_GetObjectItem(sub, "total_gain");
+			if (cJSON_IsNumber(g) && g->valuedouble > 0)
+				cJSON_AddNumberToObject(r, "light",
+							ric_light_level((uint32_t)g->valuedouble));
 			cJSON_AddItemToObject(r, "exposure", sub);
+		}
+		if (st->settings.trigger == RIC_TRIGGER_LIGHT) {
+			cJSON_AddNumberToObject(r, "light_offset", st->light_offset);
+			cJSON_AddBoolToObject(r, "probing", st->probe_active);
+		}
 		return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
 	}
 
@@ -622,6 +672,10 @@ int main(int argc, char **argv)
 		return ret < 0 ? 1 : 0;
 	ric_state_t st = {0};
 	st.adc_fd = -1;
+	st.light_now = -1;
+	st.light_offset = RIC_LIGHT_GAP; /* filter out lets in about twice the light
+					  * (XM550: 17-19k lit, 7-11k filter out);
+					  * learned at the first switch */
 	int epoll_fd = -1;
 
 	if (!rss_config_get_bool(ctx.cfg, "ircut", "enabled", true)) {

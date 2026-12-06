@@ -198,7 +198,7 @@ static const char *const choices_vcodec[] = {"h264", "h265", NULL};
 static const char *const choices_acodec[] = {"pcmu", "pcma", "l16", "aac", "opus", NULL};
 static const char *const choices_ainput[] = {"amic", "dmic", NULL};
 static const char *const choices_arate[] = {"8000", "16000", "32000", "48000", NULL};
-static const char *const choices_trigger[] = {"luma", "gain", "adc", "photo", NULL};
+static const char *const choices_trigger[] = {"light", "luma", "gain", "adc", "photo", NULL};
 static const char *const choices_align[] = {"left", "center", "right", NULL};
 static const char *const choices_position[] = {
 	"top_left",	 "top_center",	 "top_right", "bottom_left",
@@ -564,6 +564,12 @@ static const rcd_key_t keys[] = {
 	 LIVE_SEL("set-threshold", "night_threshold")},
 	{"ircut", "day_threshold", V_INT, 0, 1000000, NULL,
 	 LIVE_SEL("set-threshold", "day_threshold")},
+	/*
+	 * The light trigger's two knobs, on ric's light level (bigger is
+	 * brighter, +3 twice the light). ric refuses a pair closer than 3.
+	 */
+	{"ircut", "night_light", V_INT, 0, 99, NULL, LIVE_SEL("set-threshold", "night_light")},
+	{"ircut", "day_light", V_INT, 0, 99, NULL, LIVE_SEL("set-threshold", "day_light")},
 	/* gain trigger: night -> day by colour too (R/G, B/G x256 outside
 	 * the IR-only window); 0 = that bound unset */
 	{"ircut", "ir_rg_min", V_INT, 0, 4095, NULL, LIVE_SEL("set-threshold", "ir_rg_min")},

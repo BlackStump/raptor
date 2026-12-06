@@ -489,7 +489,9 @@ const L = {
  "http.max_clients":["Maximum viewers"],"http.username":["Username"],"http.password":["Password"],
  "osd.enabled":["Draw the overlay"],"osd.font_size":["Font size","px"],"osd.font_stroke":["Outline width","px"],
  "ircut.enabled":["Day/night switching"],
- "ircut.trigger":["Decide from","","What the camera watches to call nightfall."],
+ "ircut.trigger":["Decide from","","light: one light level and the two knobs below -- the simple one. The others are the older methods, for cameras already tuned with them."],
+ "ircut.night_light":["Go to night below","light","Night when the light level (Light now, in the status panel) falls under this. Read Light now with the room as dark as should still count as day."],
+ "ircut.day_light":["Go to day above","light","Day when the scene's own light reaches this, measured with the IR briefly off. Keep it at least 3 over Go to night below -- 3 is twice the light -- so the camera cannot click between the two. Any light that brings Light now to this level means day."],
  "ircut.pulse_ms":["Filter pulse","ms","How long the IR-cut solenoid is driven. Too short and it does not latch."],
  "ircut.night_luma":["Night below luma","","Nightfall is called when the AE's luma reading falls under this. What the AE reports for a given scene differs between SoC generations, so set it by watching this camera rather than by copying another's number."],
  "ircut.night_gain":["Night above gain","","Total sensor gain that means night whatever the luma reads — a backstop for a scene the luma metric cannot call."],
@@ -1805,6 +1807,8 @@ function groupRows(tab, g) {
  * triggers and nothing in the spelling says which.
  */
 const IRCUT_TRIGGER_ONLY = {
+  night_light: "light",
+  day_light: "light",
   night_luma: "luma",
   night_gain: "luma",
   day_gain_pct: "luma",
@@ -2677,6 +2681,11 @@ async function loadState() {
    * and rvd leaves it out entirely where the backend cannot report it, so an
    * explicit test rather than a truthiness one: 0 is a reading.
    */
+  if (ir.light !== undefined)
+    statLine(box, "Light now", String(ir.light) + (ir.probing ? " (IR off, checking)" : ""), "",
+             "The light level the Day & night knobs are set in: bigger is brighter, " +
+             "+3 is twice the light. At night with the IR on it reads the IR as well; " +
+             "the camera turns the IR off for a few seconds to read the scene alone.");
   if (ir.ae_luma !== undefined)
     statLine(box, "AE luma", String(ir.ae_luma), "",
              "The frame's mean luminance as the AE measures it, 0-255");
