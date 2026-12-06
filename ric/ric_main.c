@@ -763,7 +763,9 @@ int main(int argc, char **argv)
 		}
 	}
 
-	static const char *trigger_names[] = {"luma", "gain", "adc", "photo"};
+	static const char *trigger_names[] = {"luma", "gain", "adc", "photo", "light"};
+	_Static_assert(sizeof(trigger_names) / sizeof(trigger_names[0]) == RIC_TRIGGER_LIGHT + 1,
+		       "a name for every trigger");
 	RSS_INFO("ric running (mode=%s, trigger=%s, gpio_ircut=%d, gpio_ircut2=%d, gpio_irled=%d, "
 		 "gpio_irled2=%d, pwm_irled=%d)",
 		 st.settings.opmode == RIC_AUTO
@@ -780,6 +782,9 @@ int main(int argc, char **argv)
 			  st.settings.photo.ev_night, st.settings.photo.ev_deep,
 			  st.settings.photo.ev_day, st.settings.photo.rgain_rec,
 			  st.settings.photo.bgain_rec);
+	} else if (st.settings.trigger == RIC_TRIGGER_LIGHT) {
+		RSS_DEBUG("  light: night below %d, day at %d, offset %d", st.settings.night_light,
+			  st.settings.day_light, st.light_offset);
 	} else if (st.settings.trigger == RIC_TRIGGER_LUMA) {
 		RSS_DEBUG("  luma: night_luma=%d night_gain=%d day_gain_pct=%d",
 			  st.settings.night_luma, st.settings.night_gain, st.settings.day_gain_pct);
