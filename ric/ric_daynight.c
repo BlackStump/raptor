@@ -652,7 +652,6 @@ void ric_trigger_rearm(ric_state_t *st)
 	st->probe_recheck_polls = 0;
 	st->light_learn_wait = 0;
 	st->light_fail_holdoff = 0;
-	st->light_calib_polls = 0;
 	ric_photo_reset(&st->photo, PHOTO_PHASE_NIGHT_DETECT);
 
 	if (st->current_mode == RIC_MODE_NIGHT) {
@@ -1073,37 +1072,6 @@ void ric_poll_exposure(ric_state_t *st)
 			 ae_luma, st->settings.night_luma, total_gain, st->settings.night_gain,
 			 st->night_gain_baseline, st->settings.day_gain_pct,
 			 st->probe_active ? " (probing)" : "");
-	} else if (st->settings.trigger == RIC_TRIGGER_LIGHT && st->light_calib_polls > 0) {
-		/* Night entry: filter out, IR held off. The scene has not
-		 * changed since the last day poll, so the difference is the
-		 * filter's alone -- learned here at every dusk, then the IR
-		 * comes on and the IR-lit baseline settles as usual. */
-		bool settled = have_gain && light_settled(st, total_gain);
-		if (st->light_calib_polls > 1)
-			st->light_calib_polls--;
-		else if (!settled && --st->light_wait_left > 0)
-			; /* past the minimum: wait for the AE, up to the cap */
-		else if (--st->light_calib_polls == 0) {
-			if (settled && st->light_day_last >= 0) {
-				int raw = ric_light_level(total_gain);
-				int off = raw - st->light_day_last;
-				off = off < 0 ? 0 : off > RIC_LIGHT_OFFSET_MAX ? RIC_LIGHT_OFFSET_MAX : off;
-				if (off != st->light_offset)
-					RSS_INFO("light: filter out reads %d over day's %d: offset %d -> %d",
-						 raw, st->light_day_last, st->light_offset, off);
-				st->light_offset = off;
-			} else {
-				RSS_INFO("light: the AE did not settle at night entry; offset stays %d",
-					 st->light_offset);
-			}
-			if (st->settings.ir850_enabled)
-				ric_irled_drive(st, false, true);
-			if (st->settings.ir940_enabled)
-				ric_irled_drive(st, true, true);
-			st->cooldown_remaining = 3;
-			ric_baseline_settle_begin(st);
-		}
-		snprintf(why, sizeof(why), "night entry, IR held off to learn the filter offset");
 	} else if (st->settings.trigger == RIC_TRIGGER_LIGHT) {
 		/*
 		 * One light level, two thresholds. Day reads it straight: no
@@ -1130,7 +1098,17 @@ void ric_poll_exposure(ric_state_t *st)
 			snprintf(why, sizeof(why), "no gain reading");
 		} else if (st->current_mode == RIC_MODE_DAY) {
 			st->probe_active = false;
-			if (st->light_learn_wait > 0 && --st->light_learn_wait == 0) {
+			st->light_day_settled = light_settled(st, total_gain);
+			/* learn once the AE has settled behind the filter (at least
+			 * 3 polls, then as long as it takes, up to the cap) */
+			if (st->light_learn_wait > 1)
+				st->light_learn_wait--;
+			else if (st->light_learn_wait == 1 && !st->light_day_settled &&
+				 --st->light_wait_left > 0)
+				; /* still walking */
+			else if (st->light_learn_wait == 1 && !st->light_day_settled)
+				st->light_learn_wait = 0; /* never settled: learn nothing */
+			else if (st->light_learn_wait == 1 && --st->light_learn_wait == 0) {
 				int off = st->light_probe_level - level;
 				off = off < 0 ? 0 : off > RIC_LIGHT_OFFSET_MAX ? RIC_LIGHT_OFFSET_MAX : off;
 				if (off != st->light_offset)
@@ -1143,7 +1121,6 @@ void ric_poll_exposure(ric_state_t *st)
 						 "over-read; back to night, corrected for next time",
 						 level, k->night_light);
 			}
-			st->light_day_settled = light_settled(st, total_gain);
 			want_night = level < k->night_light;
 			snprintf(why, sizeof(why), "light %d, night below %d", level, k->night_light);
 		} else if (!ir_banks) {
@@ -1296,27 +1273,14 @@ void ric_poll_exposure(ric_state_t *st)
 
 	ric_mode_t before = st->current_mode;
 	bool checked = st->probe_active;
-	int day_last = st->light_now;
 	ric_debounce(st, want_night, want_day, total_gain, why);
 	if (st->settings.trigger == RIC_TRIGGER_LIGHT && before != st->current_mode) {
-		const ric_config_t *k = &st->settings;
 		st->light_fail_holdoff = 0;
-		if (st->current_mode == RIC_MODE_NIGHT && st->light_day_settled &&
-		    (((k->gpio_irled >= 0 || k->pwm_irled >= 0 || k->irled_cmd[0]) && k->ir850_enabled) ||
-		     (k->gpio_irled2 >= 0 && k->ir940_enabled))) {
-			/* (a sudden dark -- a light switched off -- leaves day
-			 * unsettled; the offset then waits for a slow dusk) */
-			/* ric_set_mode lit the IR with the filter; hold it off for
-			 * the filter-offset reading first (branch above) */
-			if (k->ir850_enabled)
-				ric_irled_drive(st, false, false);
-			if (k->ir940_enabled)
-				ric_irled_drive(st, true, false);
-			st->light_day_last = day_last;
-			st->light_calib_polls = RIC_PROBE_SETTLE_POLLS + 1;
-			light_settle_begin(st);
-			st->cooldown_remaining = 0;
-		}
+		/* No filter-offset reading at night entry: on an H82 it gave 6
+		 * and 9 where the checks and day agreed on 0-3 (the AE and the
+		 * ISP's night mode both move at that moment). The offset starts
+		 * at [ircut] light_offset and is corrected at a day switch a
+		 * check makes, against the settled day reading. */
 		/* A day the IR-off check found is compared with day's own
 		 * reading once the AE has settled behind the filter. */
 		if (st->current_mode == RIC_MODE_DAY) {
@@ -1324,6 +1288,7 @@ void ric_poll_exposure(ric_state_t *st)
 				st->light_probe_level = st->light_now; /* no IR to switch */
 			st->light_learn_wait = 3;
 			st->probe_active = false;
+			light_settle_begin(st);
 		}
 	}
 }

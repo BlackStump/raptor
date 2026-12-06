@@ -211,6 +211,7 @@ typedef struct {
 	 */
 	int night_light;
 	int day_light;
+	int light_offset; /* starting filter offset (default 3) */
 
 	/* ADC trigger (trigger=adc only) */
 	int adc_channel; /* SU_ADC channel number (default 0) */
@@ -296,8 +297,6 @@ typedef struct {
 	int light_probe_level;	  /* raw reading that made the last check switch to day */
 	int light_learn_wait;	  /* day polls until it is compared with day, 0 = none */
 	int light_fail_holdoff;	  /* next holdoff after a dark check, polls (doubles) */
-	int light_calib_polls;	  /* night entry: IR held off this many polls to learn the offset */
-	int light_day_last;	  /* the last day reading, for that */
 	uint32_t light_prev_gain; /* settle test: the previous poll's gain */
 	int light_agree;	  /* consecutive polls within RIC_LIGHT_SETTLE_PCT */
 	int light_wait_left;	  /* polls a reading may still wait for the AE */

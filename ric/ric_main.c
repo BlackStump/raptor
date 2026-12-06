@@ -145,6 +145,9 @@ static void load_config(ric_state_t *st)
 		cfg_clamp("night_light", rss_config_get_int(cfg, "ircut", "night_light", 40), 0, 99);
 	c->day_light =
 		cfg_clamp("day_light", rss_config_get_int(cfg, "ircut", "day_light", 43), 0, 99);
+	c->light_offset = cfg_clamp("light_offset",
+				    rss_config_get_int(cfg, "ircut", "light_offset", RIC_LIGHT_GAP), 0,
+				    RIC_LIGHT_OFFSET_MAX);
 	if (c->day_light < c->night_light + RIC_LIGHT_GAP) {
 		RSS_WARN("day_light %d is closer than %d to night_light %d; using %d", c->day_light,
 			 RIC_LIGHT_GAP, c->night_light, c->night_light + RIC_LIGHT_GAP);
@@ -362,6 +365,9 @@ static int ric_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_s
 						 : "keep it at least 3 over Go to night below");
 			*(is_night ? &c->night_light : &c->day_light) = val;
 			cfg_key = key;
+			/* a new knob is judged now, not after a back-off */
+			st->probe_holdoff_polls = 0;
+			st->light_fail_holdoff = 0;
 		} else if (strcmp(key, "ir_rg_min") == 0 || strcmp(key, "ir_rg_max") == 0 ||
 			   strcmp(key, "ir_bg_min") == 0 || strcmp(key, "ir_bg_max") == 0) {
 			if (val < 0 || val > 4095)
@@ -673,9 +679,7 @@ int main(int argc, char **argv)
 	ric_state_t st = {0};
 	st.adc_fd = -1;
 	st.light_now = -1;
-	st.light_offset = RIC_LIGHT_GAP; /* filter out lets in about twice the light
-					  * (XM550: 17-19k lit, 7-11k filter out);
-					  * learned at the first switch */
+	/* set from the config once it is loaded, below */
 	int epoll_fd = -1;
 
 	if (!rss_config_get_bool(ctx.cfg, "ircut", "enabled", true)) {
@@ -688,6 +692,7 @@ int main(int argc, char **argv)
 	st.running = ctx.running;
 	st.current_mode = RIC_MODE_DAY;
 	load_config(&st);
+	st.light_offset = st.settings.light_offset;
 	ric_json_gpio_load(&st.settings, THINGINO_JSON);
 
 	/* The only IR bank a board has must light by default. ir940 defaults
