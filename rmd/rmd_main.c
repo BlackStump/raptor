@@ -29,6 +29,10 @@ static void load_config(rmd_ctx_t *ctx)
 	ctx->settings.gpio_pin = rss_config_get_int(cfg, "motion", "gpio_pin", -1);
 	rss_strlcpy(ctx->settings.event_file, rss_config_get_str(cfg, "motion", "event_file", ""),
 		    sizeof(ctx->settings.event_file));
+	ctx->settings.person_only = rss_config_get_bool(cfg, "motion", "person_only", false);
+	if (ctx->settings.person_only && !rss_config_get_bool(cfg, "motion", "person", false))
+		RSS_WARN("[motion] person_only is set but the person check ([motion] person) "
+			 "is off: no event will fire");
 }
 
 /* Send configured IVS parameters to RVD */
@@ -87,6 +91,11 @@ static bool rmd_poll_motion(rmd_ctx_t *ctx)
 	} else {
 		RSS_DEBUG("RVD motion response parse failed: %.80s", resp);
 	}
+	/* People only: a counted person is the event, moving or standing at
+	 * the door (rvd drops one that has not moved for 30 s); motion
+	 * without one -- leaves, shadows, headlights -- raises nothing. */
+	if (ctx->settings.person_only)
+		return ctx->person_count > 0;
 	return motion;
 }
 
@@ -283,9 +292,9 @@ int main(int argc, char **argv)
 		}
 	}
 
-	RSS_INFO("rmd running (poll=%dms, cooldown=%ds, sensitivity=%d, skip=%d)",
+	RSS_INFO("rmd running (poll=%dms, cooldown=%ds, sensitivity=%d, skip=%d, events: %s)",
 		 ctx.settings.poll_interval_ms, ctx.settings.cooldown_sec, ctx.settings.sensitivity,
-		 ctx.settings.skip_frames);
+		 ctx.settings.skip_frames, ctx.settings.person_only ? "people only" : "any motion");
 
 	while (*ctx.running) {
 		bool motion = rmd_poll_motion(&ctx);

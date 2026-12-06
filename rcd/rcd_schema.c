@@ -647,6 +647,7 @@ static const rcd_key_t keys[] = {
 	{"motion", "algorithm", V_ENUM, 0, 0, choices_algorithm, SAVED},
 	{"motion", "sensitivity", V_INT, 0, 5, NULL, SAVED},
 	{"motion", "cooldown_sec", V_INT, 1, 3600, NULL, SAVED},
+	{"motion", "person_only", V_BOOL, 0, 0, NULL, SAVED},
 	{"motion", "record", V_BOOL, 0, 0, NULL, SAVED},
 	{"motion", "record_post_sec", V_INT, 0, 600, NULL, SAVED},
 

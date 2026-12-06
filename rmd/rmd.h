@@ -32,6 +32,9 @@ typedef struct {
 	int record_post_sec;
 	int gpio_pin;
 	char event_file[128]; /* created on motion, removed when it ends */
+	/* Events (ONVIF file, GPIO, recording) only while rvd counts a
+	 * person -- [motion] person must be on for it to count one. */
+	bool person_only;
 } rmd_config_t;
 
 /* Daemon context */
