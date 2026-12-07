@@ -257,6 +257,7 @@ void *rvd_swmd_thread(void *arg);
 
 /* rvd_person.c */
 int rvd_person_init(rvd_state_t *st);
+void rvd_person_deinit(void);
 void *rvd_person_thread(void *arg);
 
 #endif /* RVD_H */

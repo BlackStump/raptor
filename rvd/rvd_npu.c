@@ -25,6 +25,7 @@
 
 #include <dlfcn.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,6 +71,7 @@ static struct {
 	acl_err (*destroy_buffer)(const void *);
 	acl_err (*add_buffer)(void *, void *);
 	acl_err (*execute)(uint32_t, const void *, const void *);
+	acl_err (*finalize)(void); /* optional */
 } acl;
 static bool acl_ok, acl_tried;
 
@@ -89,7 +91,8 @@ struct RvdNpu {
 	size_t nin, nout;
 	size_t in_stride;
 	int w, h;
-	bool ctx_bound; /* set_current_context done on the detecting thread */
+	pthread_t ctx_thread; /* the thread set_current_context was done on */
+	bool ctx_bound;
 };
 
 /* The runtime, once; libraries it needs but does not name go in first */
@@ -148,6 +151,7 @@ static bool acl_load(void)
 			return false;
 		}
 	}
+	acl.finalize = (acl_err(*)(void))dlsym(h, "svp_acl_finalize");
 	if (acl.init(NULL) != 0 || acl.set_device(0) != 0) {
 		RSS_WARN("npu: svp_acl init / set_device(0) failed (is open_svp_npu loaded?)");
 		return false;
@@ -260,6 +264,10 @@ void rvd_npu_close(RvdNpu *n)
 {
 	if (!n)
 		return;
+	/* the calls below act on the current context; it may be another
+	 * thread's (the person thread ran detect) */
+	if (n->ctx)
+		acl.set_current_context(n->ctx);
 	if (n->in) {
 		acl.destroy_dataset(n->in);
 	}
@@ -386,6 +394,19 @@ RvdNpu *rvd_npu_open(const char *path)
 	return n;
 }
 
+/* After the last close: give the device back, so the driver has nothing
+ * to clean up when rvd exits (it logged a trace and MMB LEAK lines) */
+void rvd_npu_exit(void)
+{
+	if (!acl_ok)
+		return;
+	acl.reset_device(0);
+	if (acl.finalize)
+		acl.finalize();
+	acl_ok = false;
+	acl_tried = false;
+}
+
 int rvd_npu_width(const RvdNpu *n) { return n ? n->w : 0; }
 int rvd_npu_height(const RvdNpu *n) { return n ? n->h : 0; }
 uint8_t *rvd_npu_input(RvdNpu *n) { return n ? n->inbuf[0] : NULL; }
@@ -399,10 +420,11 @@ int rvd_npu_detect(RvdNpu *n, QBox *boxes, int max, int min_score)
 	static npu_det det[NPU_MAX_DETS];
 	if (!n)
 		return -1;
-	if (!n->ctx_bound) {
+	if (!n->ctx_bound || !pthread_equal(n->ctx_thread, pthread_self())) {
 		/* a context belongs to a thread; the person thread runs this */
 		if (acl.set_current_context(n->ctx) != 0)
 			return -1;
+		n->ctx_thread = pthread_self();
 		n->ctx_bound = true;
 	}
 	acl.flush(n->inbuf[0], n->insize[0]);
@@ -475,6 +497,7 @@ RvdNpu *rvd_npu_open(const char *model_path)
 	return NULL;
 }
 void rvd_npu_close(RvdNpu *n) { (void)n; }
+void rvd_npu_exit(void) {}
 int rvd_npu_width(const RvdNpu *n) { (void)n; return 0; }
 int rvd_npu_height(const RvdNpu *n) { (void)n; return 0; }
 uint8_t *rvd_npu_input(RvdNpu *n) { (void)n; return NULL; }

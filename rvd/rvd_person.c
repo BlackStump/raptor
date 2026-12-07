@@ -325,6 +325,18 @@ static int iou_pct(const QBox *a, const QBox *b)
 	return un > 0 ? (int)(in * 100 / un) : 0;
 }
 
+/* After the person thread has been joined: unload the NPU model */
+void rvd_person_deinit(void)
+{
+	if (g_npu) {
+		rvd_npu_close(g_npu);
+		g_npu = NULL;
+		g_in = NULL;
+		rvd_npu_exit();
+		RSS_INFO("motion: NPU model unloaded");
+	}
+}
+
 void *rvd_person_thread(void *arg)
 {
 	rvd_state_t *st = arg;

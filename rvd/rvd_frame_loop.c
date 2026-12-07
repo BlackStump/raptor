@@ -609,6 +609,7 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 			st->person_tid = 0;
 		}
 	}
+	rvd_person_deinit(); /* the NPU model, if one was loaded */
 
 	/* Stop all encoder threads + disable FS + stop enc */
 	for (int i = 0; i < st->stream_count; i++)

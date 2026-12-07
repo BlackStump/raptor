@@ -20,6 +20,8 @@ typedef struct RvdNpu RvdNpu;
  * model is missing */
 RvdNpu *rvd_npu_open(const char *model_path);
 void rvd_npu_close(RvdNpu *n);
+/* Release the NPU device after the last close */
+void rvd_npu_exit(void);
 int rvd_npu_width(const RvdNpu *n);
 int rvd_npu_height(const RvdNpu *n);
 
