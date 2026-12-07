@@ -1,5 +1,5 @@
 SRCS := rvd_main.c rvd_pipeline.c rvd_frame_loop.c rvd_ctrl.c rvd_osd.c rvd_ivs.c rvd_swmd.c rvd_ring_size.c \
-        rvd_person.c qnet.c
+        rvd_person.c qnet.c rvd_npu.c
 OBJS := $(SRCS:.c=.o)
 BIN  := rvd
 

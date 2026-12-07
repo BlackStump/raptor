@@ -56,8 +56,20 @@
  * picture, software motion rests until it settles, and without this the
  * person would drop out of view (and the lamp go off) while still there.
  *
+ * THE NPU (Hi3516CV610)
+ *
+ * Where the SoC has an NPU and its runtime, the check runs there instead
+ * (rvd_npu.c): the vendor's YOLOv8 human/vehicle model, 640x384, in
+ * 20-55 ms. The sub-stream frame goes in at full width, top-aligned, the
+ * rest black -- a 640x360 frame is copied, not shrunk (a person 3-5 m off
+ * scored 0.63 so, 0.52 stretched). Boxes, scores and every rule above
+ * stay the same; person_score is the same 0..100. [motion] person_engine
+ * = auto (the NPU when it opens, else the CPU model), npu or cpu;
+ * person_npu_model names its file (default
+ * /usr/share/raptor/det_hv_hor.bin, the vendor's own, unwrapped on load).
+ *
  * [motion] person = true turns it on (it needs the software motion path);
- * person_model names the model file.
+ * person_model names the CPU model's file.
  */
 
 #include <errno.h>
@@ -73,6 +85,7 @@
 #endif
 
 #include "qnet.h"
+#include "rvd_npu.h"
 #include "rvd.h"
 
 #define PERSON_HOLD_US 3000000 /* persons stay reported this long after the last sighting */
@@ -81,8 +94,10 @@
 #define PERSON_STILL_IOU 85 /* % overlap at which a new sighting counts as not moving */
 #define PERSON_STILL_MAX_US 30000000 /* a counted person who has not moved for this long is dropped */
 #define PERSON_DEFAULT_MODEL "/usr/share/raptor/person.qnet"
+#define PERSON_DEFAULT_NPU_MODEL "/usr/share/raptor/det_hv_hor.bin"
 
 static QNet *g_net;
+static RvdNpu *g_npu; /* instead of g_net where it opened */
 static int g_score = 50;
 static int g_interval_ms = 500;
 static uint8_t *g_in; /* model input, NV21 */
@@ -98,26 +113,43 @@ int rvd_person_init(rvd_state_t *st)
 			 "algorithm = soft); off");
 		return RSS_ERR;
 	}
+	const char *engine = rss_config_get_str(st->cfg, "motion", "person_engine", "auto");
+	const char *path = NULL;
+	if (strcmp(engine, "cpu") != 0) {
+		path = rss_config_get_str(st->cfg, "motion", "person_npu_model",
+					  PERSON_DEFAULT_NPU_MODEL);
+		g_npu = rvd_npu_open(path);
+		if (g_npu) {
+			g_mw = rvd_npu_width(g_npu);
+			g_mh = rvd_npu_height(g_npu);
+			g_in = rvd_npu_input(g_npu); /* frames go straight into its buffer */
+		} else if (strcmp(engine, "npu") == 0) {
+			RSS_WARN("motion: person_engine = npu and the NPU did not open; person "
+				 "check off");
+			return RSS_ERR;
+		}
+	}
+	if (!g_npu) {
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
-	if (!(getauxval(AT_HWCAP) & HWCAP_NEON)) {
-		RSS_WARN("motion: person check built for NEON, and this CPU has none; off");
-		return RSS_ERR;
-	}
+		if (!(getauxval(AT_HWCAP) & HWCAP_NEON)) {
+			RSS_WARN("motion: person check built for NEON, and this CPU has none; off");
+			return RSS_ERR;
+		}
 #endif
-	const char *path =
-		rss_config_get_str(st->cfg, "motion", "person_model", PERSON_DEFAULT_MODEL);
-	g_net = qnet_open(path);
-	if (!g_net) {
-		RSS_WARN("motion: cannot load the person model %s; person check off", path);
-		return RSS_ERR;
-	}
-	g_mw = qnet_width(g_net);
-	g_mh = qnet_height(g_net);
-	g_in = malloc((size_t)g_mw * g_mh * 3 / 2);
-	if (!g_in) {
-		qnet_close(g_net);
-		g_net = NULL;
-		return RSS_ERR;
+		path = rss_config_get_str(st->cfg, "motion", "person_model", PERSON_DEFAULT_MODEL);
+		g_net = qnet_open(path);
+		if (!g_net) {
+			RSS_WARN("motion: cannot load the person model %s; person check off", path);
+			return RSS_ERR;
+		}
+		g_mw = qnet_width(g_net);
+		g_mh = qnet_height(g_net);
+		g_in = malloc((size_t)g_mw * g_mh * 3 / 2);
+		if (!g_in) {
+			qnet_close(g_net);
+			g_net = NULL;
+			return RSS_ERR;
+		}
 	}
 	g_score = rss_config_get_int(st->cfg, "motion", "person_score", 50);
 	if (g_score < 1)
@@ -130,9 +162,10 @@ int rvd_person_init(rvd_state_t *st)
 		g_interval_ms = 100;
 	st->ivs_persondet = true; /* ivs-status reports "persons" from here on */
 	atomic_store(&st->ivs_person_count, 0);
-	RSS_INFO("motion: person check on (%s, %dx%d input%s, score >= %d, every %d ms while "
+	RSS_INFO("motion: person check on (%s %s, %dx%d input%s, score >= %d, every %d ms while "
 		 "motion)",
-		 path, g_mw, g_mh, g_crop ? " around the motion" : "", g_score, g_interval_ms);
+		 g_npu ? "NPU," : "CPU,", path, g_mw, g_mh, g_crop ? " around the motion" : "",
+		 g_score, g_interval_ms);
 	return RSS_OK;
 }
 
@@ -197,8 +230,11 @@ static void person_scale(const uint8_t *src, int w, int h, bool nv12, int cx, in
 	uint8_t *y = g_in, *vu = g_in + (size_t)g_mw * g_mh;
 	const uint8_t *suv = src + (size_t)w * h;
 
+	/* the NPU model: top-aligned, black below (as measured best) */
+	if (g_npu)
+		oy = 0;
 	g_map.cx = cx, g_map.cy = cy, g_map.ox = ox, g_map.oy = oy, g_map.s = s;
-	memset(y, 128, (size_t)g_mw * g_mh);
+	memset(y, g_npu ? 16 : 128, (size_t)g_mw * g_mh);
 	memset(vu, 128, (size_t)g_mw * g_mh / 2);
 	for (int dy = 0; dy < dh; dy++) {
 		const uint8_t *row = src + (size_t)(cy + dy * 1024 / s) * w + cx;
@@ -253,8 +289,9 @@ static bool person_grab(rvd_state_t *st, int chn)
 static int person_count(QBox *best)
 {
 	QBox box[PERSON_MAX_BOXES];
-	int k = qnet_detect(g_net, g_in, g_mw, g_in + (size_t)g_mw * g_mh, g_mw, box,
-			    PERSON_MAX_BOXES, g_score);
+	int k = g_npu ? rvd_npu_detect(g_npu, box, PERSON_MAX_BOXES, g_score)
+		      : qnet_detect(g_net, g_in, g_mw, g_in + (size_t)g_mw * g_mh, g_mw, box,
+				    PERSON_MAX_BOXES, g_score);
 	int n = 0;
 
 	/* model pixels to frame pixels */
