@@ -25,6 +25,10 @@
  * before ctrl is active. Commands that modify width/height (set-resolution,
  * set-codec) stop the encoder thread first via do_stream_restart.
  */
+/* software motion's grid (rvd_swmd.c); the person check crops on it */
+#define SWMD_GX 16
+#define SWMD_GY 12
+
 typedef struct {
 	rss_video_config_t enc_cfg;
 	rss_fs_config_t fs_cfg;
@@ -194,6 +198,11 @@ struct rvd_state {
 	_Atomic bool swmd_active;
 	_Atomic int swmd_sens;	      /* 0-4, IVS's scale */
 	_Atomic int swmd_interval_ms; /* between checks */
+	/* where the last motion was (grid SWMD_GX x SWMD_GY): the largest group of changed cells,
+	 * grid x0 | y0 << 8 | x1 << 16 | y1 << 24 (inclusive, 16x12 grid),
+	 * and when (0 = none yet). The person check crops around it. */
+	_Atomic uint32_t swmd_box;
+	_Atomic int64_t swmd_box_ts;
 
 	/* Person check on software motion (rvd_person.c): fills
 	 * ivs_person_count and sets ivs_persondet. */

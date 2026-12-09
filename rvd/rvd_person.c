@@ -12,9 +12,17 @@
  * THE INPUT
  *
  * The model takes one NV21 picture of exactly qnet_width() x qnet_height()
- * (320x192). The whole sub-stream frame is scaled into it, aspect kept,
- * the rest left mid-grey: a person anywhere in the view is seen, at the
- * cost of resolution (a 640x360 frame becomes 320x180).
+ * (320x192). It looks where software motion last saw the largest group
+ * of changed cells, grown by one cell each way: that part of the
+ * sub-stream frame, widened or heightened to the model's aspect and never
+ * smaller than the model (no enlarging), goes in at up to full size. The
+ * model is trained on such crops (cpu-models: "a crop of the motion region
+ * at the scale it was trained for"); the whole 640x360 frame squeezed into
+ * 320x180 halved a distant person. With no motion area in the last 2 s
+ * (someone already counted standing still), or one as big as the frame,
+ * the whole frame goes in, aspect kept, the rest mid-grey. [motion]
+ * person_crop = false always takes the whole frame. Boxes are mapped back
+ * to frame pixels, so checks on different crops compare.
  *
  * WHAT COUNTS AS A PERSON
  *
@@ -79,6 +87,7 @@ static int g_score = 50;
 static int g_interval_ms = 500;
 static uint8_t *g_in; /* model input, NV21 */
 static int g_mw, g_mh;
+static bool g_crop = true; /* [motion] person_crop */
 
 int rvd_person_init(rvd_state_t *st)
 {
@@ -115,44 +124,95 @@ int rvd_person_init(rvd_state_t *st)
 		g_score = 1;
 	if (g_score > 100)
 		g_score = 100;
+	g_crop = rss_config_get_bool(st->cfg, "motion", "person_crop", true);
 	g_interval_ms = rss_config_get_int(st->cfg, "motion", "person_interval_ms", 500);
 	if (g_interval_ms < 100)
 		g_interval_ms = 100;
 	st->ivs_persondet = true; /* ivs-status reports "persons" from here on */
 	atomic_store(&st->ivs_person_count, 0);
-	RSS_INFO("motion: person check on (%s, %dx%d input, score >= %d, every %d ms while "
+	RSS_INFO("motion: person check on (%s, %dx%d input%s, score >= %d, every %d ms while "
 		 "motion)",
-		 path, g_mw, g_mh, g_score, g_interval_ms);
+		 path, g_mw, g_mh, g_crop ? " around the motion" : "", g_score, g_interval_ms);
 	return RSS_OK;
 }
 
-/* The whole frame, scaled into the model's input with its aspect kept,
- * nearest pixel; the border mid-grey. NV12 sources get U and V swapped. */
-static void person_scale(const uint8_t *src, int w, int h, bool nv12)
+/* Where the model's input came from in the frame: frame x = cx + (model
+ * x - ox) * 1024 / s, likewise y. Boxes go back to frame pixels with it, so
+ * checks on different crops compare. */
+static struct {
+	int cx, cy, ox, oy, s;
+} g_map;
+
+#define PERSON_CROP_AGE_US 2000000 /* a motion area older than this: whole frame */
+
+/*
+ * The part of a w x h frame to look at: around the last motion area, grown
+ * by a cell each way, in the model's aspect, never smaller than the model
+ * (no upscaling), else the whole frame. Even coordinates (chroma).
+ */
+static void person_crop(rvd_state_t *st, int w, int h, int *cx, int *cy, int *cw, int *ch)
 {
-	/* scale (x1024) that fits w x h into g_mw x g_mh */
-	int sx = g_mw * 1024 / w, sy = g_mh * 1024 / h;
+	*cx = 0, *cy = 0, *cw = w, *ch = h;
+	if (!g_crop)
+		return;
+	int64_t ts = atomic_load(&st->swmd_box_ts);
+	if (!ts || rss_timestamp_us() - ts > PERSON_CROP_AGE_US)
+		return;
+	uint32_t b = atomic_load(&st->swmd_box);
+	int gx0 = (int)(b & 0xff) - 1, gy0 = (int)(b >> 8 & 0xff) - 1;
+	int gx1 = (int)(b >> 16 & 0xff) + 1, gy1 = (int)(b >> 24 & 0xff) + 1;
+	gx0 = gx0 < 0 ? 0 : gx0, gy0 = gy0 < 0 ? 0 : gy0;
+	gx1 = gx1 >= SWMD_GX ? SWMD_GX - 1 : gx1, gy1 = gy1 >= SWMD_GY ? SWMD_GY - 1 : gy1;
+	int x0 = gx0 * w / SWMD_GX, x1 = (gx1 + 1) * w / SWMD_GX;
+	int y0 = gy0 * h / SWMD_GY, y1 = (gy1 + 1) * h / SWMD_GY;
+	int bw = x1 - x0, bh = y1 - y0;
+	/* the model's aspect, then at least its size */
+	if ((int64_t)bw * g_mh < (int64_t)bh * g_mw)
+		bw = (int)((int64_t)bh * g_mw / g_mh);
+	else
+		bh = (int)((int64_t)bw * g_mh / g_mw);
+	if (bw < g_mw || bh < g_mh)
+		bw = g_mw, bh = g_mh;
+	if (bw >= w || bh >= h)
+		return; /* as big as the frame: the whole of it */
+	int x = (x0 + x1) / 2 - bw / 2, y = (y0 + y1) / 2 - bh / 2;
+	x = x < 0 ? 0 : x + bw > w ? w - bw : x;
+	y = y < 0 ? 0 : y + bh > h ? h - bh : y;
+	*cx = x & ~1, *cy = y & ~1, *cw = bw & ~1, *ch = bh & ~1;
+}
+
+/* A cw x ch part of the frame at cx,cy, scaled into the model's input with
+ * its aspect kept, nearest pixel, never enlarged; the border mid-grey.
+ * NV12 sources get U and V swapped. */
+static void person_scale(const uint8_t *src, int w, int h, bool nv12, int cx, int cy, int cw,
+			 int ch)
+{
+	/* scale (x1024) that fits cw x ch into g_mw x g_mh */
+	int sx = g_mw * 1024 / cw, sy = g_mh * 1024 / ch;
 	int s = sx < sy ? sx : sy;
-	int dw = w * s / 1024, dh = h * s / 1024;
+	if (s > 1024)
+		s = 1024;
+	int dw = cw * s / 1024, dh = ch * s / 1024;
 	int ox = (g_mw - dw) / 2 & ~1, oy = (g_mh - dh) / 2 & ~1;
 	uint8_t *y = g_in, *vu = g_in + (size_t)g_mw * g_mh;
 	const uint8_t *suv = src + (size_t)w * h;
 
+	g_map.cx = cx, g_map.cy = cy, g_map.ox = ox, g_map.oy = oy, g_map.s = s;
 	memset(y, 128, (size_t)g_mw * g_mh);
 	memset(vu, 128, (size_t)g_mw * g_mh / 2);
 	for (int dy = 0; dy < dh; dy++) {
-		const uint8_t *row = src + (size_t)(dy * 1024 / s) * w;
+		const uint8_t *row = src + (size_t)(cy + dy * 1024 / s) * w + cx;
 		uint8_t *d = y + (size_t)(oy + dy) * g_mw + ox;
 		for (int dx = 0; dx < dw; dx++)
 			d[dx] = row[dx * 1024 / s];
 	}
 	for (int dy = 0; dy < dh / 2; dy++) {
-		int syc = (dy * 2 * 1024 / s) / 2;
-		const uint8_t *row = suv + (size_t)syc * w;
+		int sy2 = (cy + dy * 2 * 1024 / s) / 2;
+		const uint8_t *row = suv + (size_t)sy2 * w;
 		uint8_t *d = vu + (size_t)(oy / 2 + dy) * g_mw + ox;
 		for (int dx = 0; dx < dw / 2; dx++) {
-			int sxc = (dx * 2 * 1024 / s) / 2;
-			uint8_t a = row[sxc * 2], b = row[sxc * 2 + 1];
+			int sx2 = (cx + dx * 2 * 1024 / s) / 2;
+			uint8_t a = row[sx2 * 2], b = row[sx2 * 2 + 1];
 			d[dx * 2] = nv12 ? b : a; /* V */
 			d[dx * 2 + 1] = nv12 ? a : b; /* U */
 		}
@@ -172,8 +232,13 @@ static bool person_grab(rvd_state_t *st, int chn)
 	if (ret == 0 && frame && info.virt_addr && info.width >= 64 && info.height >= 64 &&
 	    (info.pixfmt == RSS_PIXFMT_NV12 || info.pixfmt == RSS_PIXFMT_NV21) &&
 	    info.size >= (uint32_t)info.width * info.height * 3 / 2) {
+		int cx, cy, cw, ch;
+		person_crop(st, info.width, info.height, &cx, &cy, &cw, &ch);
 		person_scale(info.virt_addr, info.width, info.height,
-			     info.pixfmt == RSS_PIXFMT_NV12);
+			     info.pixfmt == RSS_PIXFMT_NV12, cx, cy, cw, ch);
+		if (cw != info.width || ch != info.height)
+			RSS_DEBUG("person: looking at %dx%d at %d,%d of %dx%d", cw, ch, cx, cy,
+				  info.width, info.height);
 		ok = true;
 	}
 	if (frame)
@@ -192,6 +257,13 @@ static int person_count(QBox *best)
 			    PERSON_MAX_BOXES, g_score);
 	int n = 0;
 
+	/* model pixels to frame pixels */
+	for (int i = 0; i < k; i++) {
+		box[i].x = g_map.cx + (box[i].x - g_map.ox) * 1024 / g_map.s;
+		box[i].y = g_map.cy + (box[i].y - g_map.oy) * 1024 / g_map.s;
+		box[i].w = box[i].w * 1024 / g_map.s;
+		box[i].h = box[i].h * 1024 / g_map.s;
+	}
 	for (int i = 0; i < k; i++) {
 		if (box[i].score >= g_score && box[i].h > box[i].w) {
 			if (!n || box[i].score > best->score)

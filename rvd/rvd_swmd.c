@@ -34,8 +34,6 @@
 
 #include "rvd.h"
 
-#define SWMD_GX 16
-#define SWMD_GY 12
 #define SWMD_CELLS (SWMD_GX * SWMD_GY)
 #define SWMD_STEP 4		   /* sample every 4th pixel, both ways */
 #define SWMD_HOLD_US 2000000	   /* motion stays on this long after a hit */
@@ -139,6 +137,45 @@ static int swmd_grab(rvd_state_t *st, int chn, int *cells)
 	RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, chn, 0);
 	pthread_mutex_unlock(&rvd_raw_lock);
 	return ret;
+}
+
+/* The largest 8-connected group of changed cells, packed for swmd_box */
+static uint32_t swmd_group(const bool *changed)
+{
+	int8_t seen[SWMD_CELLS] = {0};
+	int stack[SWMD_CELLS];
+	int best = 0;
+	uint32_t box = 0;
+	for (int i = 0; i < SWMD_CELLS; i++) {
+		if (!changed[i] || seen[i])
+			continue;
+		int sp = 0, n = 0;
+		int x0 = SWMD_GX, y0 = SWMD_GY, x1 = -1, y1 = -1;
+		stack[sp++] = i;
+		seen[i] = 1;
+		while (sp) {
+			int c = stack[--sp], cx = c % SWMD_GX, cy = c / SWMD_GX;
+			n++;
+			x0 = cx < x0 ? cx : x0, x1 = cx > x1 ? cx : x1;
+			y0 = cy < y0 ? cy : y0, y1 = cy > y1 ? cy : y1;
+			for (int dy = -1; dy <= 1; dy++)
+				for (int dx = -1; dx <= 1; dx++) {
+					int nx = cx + dx, ny = cy + dy;
+					if (nx < 0 || ny < 0 || nx >= SWMD_GX || ny >= SWMD_GY)
+						continue;
+					int j = ny * SWMD_GX + nx;
+					if (changed[j] && !seen[j]) {
+						seen[j] = 1;
+						stack[sp++] = j;
+					}
+				}
+		}
+		if (n > best) {
+			best = n;
+			box = (uint32_t)x0 | (uint32_t)y0 << 8 | (uint32_t)x1 << 16 | (uint32_t)y1 << 24;
+		}
+	}
+	return box;
 }
 
 /* motion still on but nothing seen for the hold time: off */
@@ -245,6 +282,10 @@ void *rvd_swmd_thread(void *arg)
 			continue;
 		}
 		motion_now = changed >= swmd_min_cells[sens];
+		if (motion_now) {
+			atomic_store(&st->swmd_box, swmd_group(cell_changed));
+			atomic_store(&st->swmd_box_ts, now);
+		}
 
 		/* background: quick where still, slow where something is, so
 		 * a parked car or a moved chair fades in over ~10 s. It tracks
